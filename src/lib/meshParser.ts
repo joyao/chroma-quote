@@ -16,9 +16,21 @@ export interface Slicer3mfMetadata {
   filaments: Slicer3mfFilament[];
 }
 
+export interface ZipPartOption {
+  id: string;
+  label: string;
+  model: ParsedModel;
+}
+
+export interface ZipArchiveContext {
+  archiveName: string;
+  parts: ZipPartOption[];
+  activePartId: string;
+}
+
 export interface ParsedModel {
   fileName: string;
-  format: 'STL' | '3MF' | 'OBJ' | 'SAMPLE';
+  format: 'STL' | '3MF' | 'OBJ' | 'ZIP' | 'SAMPLE';
   geometry: THREE.BufferGeometry;
   volumeCm3: number;
   surfaceAreaCm2: number;
@@ -29,6 +41,7 @@ export interface ParsedModel {
   };
   triangleCount: number;
   slicerMetadata?: Slicer3mfMetadata;
+  zipContext?: ZipArchiveContext;
 }
 
 function finalizeGeometry(
@@ -611,6 +624,210 @@ async function extractBambu3mfMetadata(
   return parsedModel;
 }
 
+function combineModelsOnPlate(
+  models: ParsedModel[],
+  archiveName: string
+): ParsedModel {
+  const gapMm = 6;
+  const maxRowWidthMm = 230;
+
+  // Arrange parts in clean rows on the build plate (Three.js X = CAD X, Three.js Z = -CAD Y, Three.js Y = CAD Z)
+  interface PlacedPart {
+    model: ParsedModel;
+    offsetX: number;
+    offsetZ: number;
+  }
+
+  const placed: PlacedPart[] = [];
+  let cursorX = 0;
+  let cursorZ = 0;
+  let rowDepth = 0;
+  let totalWidth = 0;
+
+  for (const m of models) {
+    const w = m.dimensionsMm.x;
+    const d = m.dimensionsMm.y;
+    if (cursorX > 0 && cursorX + w > maxRowWidthMm) {
+      cursorX = 0;
+      cursorZ += rowDepth + gapMm;
+      rowDepth = 0;
+    }
+    placed.push({
+      model: m,
+      offsetX: cursorX + w / 2,
+      offsetZ: cursorZ + d / 2,
+    });
+    cursorX += w + gapMm;
+    rowDepth = Math.max(rowDepth, d);
+    totalWidth = Math.max(totalWidth, cursorX - gapMm);
+  }
+
+  const totalDepth = cursorZ + rowDepth;
+  const shiftX = totalWidth / 2;
+  const shiftZ = totalDepth / 2;
+
+  let totalFloats = 0;
+  let totalVolumeCm3 = 0;
+  let totalSurfaceAreaCm2 = 0;
+  let totalTriangles = 0;
+  let maxZHeight = 0;
+
+  for (const p of placed) {
+    const posAttr = p.model.geometry.getAttribute('position');
+    totalFloats += posAttr.count * 3;
+    totalVolumeCm3 += p.model.volumeCm3;
+    totalSurfaceAreaCm2 += p.model.surfaceAreaCm2;
+    totalTriangles += p.model.triangleCount;
+    maxZHeight = Math.max(maxZHeight, p.model.dimensionsMm.z);
+  }
+
+  const mergedPositions = new Float32Array(totalFloats);
+  let writeIdx = 0;
+
+  for (const p of placed) {
+    const posAttr = p.model.geometry.getAttribute('position');
+    const dx = p.offsetX - shiftX;
+    const dz = p.offsetZ - shiftZ;
+    for (let i = 0; i < posAttr.count; i++) {
+      mergedPositions[writeIdx++] = posAttr.getX(i) + dx;
+      mergedPositions[writeIdx++] = posAttr.getY(i);
+      mergedPositions[writeIdx++] = posAttr.getZ(i) + dz;
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(mergedPositions, 3));
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  return {
+    fileName: `${archiveName} (${models.length} parts)`,
+    format: 'ZIP',
+    geometry,
+    volumeCm3: Math.round(totalVolumeCm3 * 100) / 100,
+    surfaceAreaCm2: Math.round(totalSurfaceAreaCm2 * 100) / 100,
+    dimensionsMm: {
+      x: Math.round(totalWidth * 10) / 10,
+      y: Math.round(totalDepth * 10) / 10,
+      z: Math.round(maxZHeight * 10) / 10,
+    },
+    triangleCount: totalTriangles,
+  };
+}
+
+async function parseZipBuffer(
+  buffer: ArrayBuffer,
+  archiveName: string
+): Promise<ParsedModel> {
+  const zip = await JSZip.loadAsync(buffer);
+  const candidateEntries = Object.values(zip.files)
+    .filter((entry) => {
+      if (entry.dir) return false;
+      const lower = entry.name.toLowerCase();
+      if (lower.includes('__macosx/') || lower.split('/').pop()?.startsWith('._')) {
+        return false;
+      }
+      return (
+        lower.endsWith('.3mf') ||
+        lower.endsWith('.stl') ||
+        lower.endsWith('.obj')
+      );
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 25);
+
+  if (candidateEntries.length === 0) {
+    throw new Error(
+      'No .STL, .3MF, or .OBJ 3D model files were found inside this .ZIP archive.'
+    );
+  }
+
+  const parsedParts: ZipPartOption[] = [];
+  for (const entry of candidateEntries) {
+    const baseName = entry.name.split('/').pop() || entry.name;
+    const ext = baseName.split('.').pop()?.toLowerCase() || '';
+    try {
+      let partModel: ParsedModel;
+      if (ext === '3mf') {
+        const partBuf = await entry.async('arraybuffer');
+        partModel = await parse3mfBuffer(partBuf, baseName);
+      } else if (ext === 'stl') {
+        const partBuf = await entry.async('arraybuffer');
+        partModel = parseStlBuffer(partBuf, baseName);
+      } else {
+        const partText = await entry.async('text');
+        partModel = parseObjText(partText, baseName);
+      }
+      parsedParts.push({
+        id: entry.name,
+        label: baseName,
+        model: partModel,
+      });
+    } catch {
+      // Skip corrupted or empty individual entry inside ZIP
+    }
+  }
+
+  if (parsedParts.length === 0) {
+    throw new Error(
+      'Found 3D files inside the .ZIP archive, but none contained valid mesh geometry.'
+    );
+  }
+
+  if (parsedParts.length === 1) {
+    const single = parsedParts[0];
+    return {
+      ...single.model,
+      fileName: `${archiveName} / ${single.label}`,
+    };
+  }
+
+  const combinedModel = combineModelsOnPlate(
+    parsedParts.map((p) => p.model),
+    archiveName
+  );
+  const allOption: ZipPartOption = {
+    id: '__ALL__',
+    label: `All parts combined (${parsedParts.length})`,
+    model: combinedModel,
+  };
+
+  const partsList: ZipPartOption[] = [allOption, ...parsedParts];
+
+  // Prefer a Bambu .3mf with exact slicer metadata if present; otherwise default to all parts combined
+  const bambu3mfPart = parsedParts.find((p) => Boolean(p.model.slicerMetadata));
+  const defaultPart = bambu3mfPart || allOption;
+
+  const zipContext: ZipArchiveContext = {
+    archiveName,
+    parts: partsList,
+    activePartId: defaultPart.id,
+  };
+
+  return {
+    ...defaultPart.model,
+    zipContext,
+  };
+}
+
+export function selectZipPart(
+  currentModel: ParsedModel,
+  partId: string
+): ParsedModel {
+  const ctx = currentModel.zipContext;
+  if (!ctx) return currentModel;
+  const chosen = ctx.parts.find((p) => p.id === partId);
+  if (!chosen) return currentModel;
+  return {
+    ...chosen.model,
+    zipContext: {
+      ...ctx,
+      activePartId: chosen.id,
+    },
+  };
+}
+
 export async function parseModelFile(file: File): Promise<ParsedModel> {
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
   if (ext === 'stl') {
@@ -625,7 +842,13 @@ export async function parseModelFile(file: File): Promise<ParsedModel> {
     const buf = await file.arrayBuffer();
     return parse3mfBuffer(buf, file.name);
   }
-  throw new Error('Unsupported file format. Please upload .STL, .3MF, or .OBJ.');
+  if (ext === 'zip') {
+    const buf = await file.arrayBuffer();
+    return parseZipBuffer(buf, file.name);
+  }
+  throw new Error(
+    'Unsupported file format. Please upload .STL, .3MF, .OBJ, or .ZIP.'
+  );
 }
 
 /**

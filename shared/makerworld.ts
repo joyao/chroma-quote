@@ -193,3 +193,91 @@ export function extractMakerWorldMetadataFromHtml(
     profiles,
   };
 }
+
+export interface SmartMakerWorldPaste {
+  url: string;
+  parsed: ParsedMakerWorldUrl;
+  extractedTitle?: string;
+  weightGrams?: number;
+  hours?: number;
+  mins?: number;
+}
+
+/**
+ * Extracts a MakerWorld URL plus optional title, weight (g / 克), and print time
+ * (e.g. "2.5h", "2h 15m", "2小時15分", "95 min") from mobile share text or copied page text.
+ */
+export function parseMakerWorldSmartText(
+  rawText: string
+): SmartMakerWorldPaste | null {
+  const urlMatch = rawText.match(
+    /https?:\/\/(?:www\.)?makerworld\.com(?:\.cn)?\/[^\s"'<>]+/i
+  );
+  const candidateUrl = urlMatch ? urlMatch[0] : rawText.trim();
+  const parsed = parseMakerWorldUrl(candidateUrl);
+  if (!parsed) return null;
+
+  const rest = rawText.replace(candidateUrl, ' ').trim();
+
+  // Extract weight in grams (e.g. "65.4g", "65 g", "65克")
+  let weightGrams: number | undefined;
+  const weightMatch = rest.match(/(\d+(?:\.\d+)?)\s*(?:g|克)(?=\b|\s|$|[,，。/])/i);
+  if (weightMatch) {
+    const val = parseFloat(weightMatch[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 10000) {
+      weightGrams = Math.round(val * 10) / 10;
+    }
+  }
+
+  // Extract print duration (e.g. "2h 15m", "2.5 h", "2小時15分", "45 min")
+  let hours: number | undefined;
+  let mins: number | undefined;
+  const hmMatch = rest.match(
+    /(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|小時)\s*(?:(\d+)\s*(?:m|min|mins|分|分鐘))?/i
+  );
+  if (hmMatch) {
+    const totalMins = Math.round(
+      parseFloat(hmMatch[1]) * 60 + (hmMatch[2] ? parseInt(hmMatch[2], 10) : 0)
+    );
+    if (totalMins > 0) {
+      hours = Math.floor(totalMins / 60);
+      mins = totalMins % 60;
+    }
+  } else {
+    const minOnly = rest.match(/(\d+)\s*(?:min|mins|分鐘)/i);
+    if (minOnly) {
+      const totalMins = parseInt(minOnly[1], 10);
+      if (totalMins > 0) {
+        hours = Math.floor(totalMins / 60);
+        mins = totalMins % 60;
+      }
+    }
+  }
+
+  // Extract clean title if Bambu Handy share text included one before the URL
+  let extractedTitle: string | undefined;
+  const cleanedTitle = rest
+    .replace(/(\d+(?:\.\d+)?)\s*(?:g|克)(?=\b|\s|$|[,，。/])/gi, '')
+    .replace(
+      /(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|小時)\s*(?:(\d+)\s*(?:m|min|mins|分|分鐘))?/gi,
+      ''
+    )
+    .replace(/(\d+)\s*(?:min|mins|分鐘)/gi, '')
+    .replace(/[-–—|•·:：]+$/g, '')
+    .replace(/^[-–—|•·:：]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanedTitle.length >= 2 && cleanedTitle.length <= 100) {
+    extractedTitle = cleanedTitle;
+  }
+
+  return {
+    url: candidateUrl,
+    parsed,
+    extractedTitle,
+    weightGrams,
+    hours,
+    mins,
+  };
+}
+

@@ -398,7 +398,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         ref={fileInputRef}
         id="model-file-input"
         type="file"
-        accept=".stl,.3mf,.obj"
         style={{ display: 'none' }}
         onChange={handleFileChange}
       />

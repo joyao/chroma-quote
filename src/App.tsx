@@ -17,6 +17,7 @@ import {
 import {
   createSampleModel,
   parseModelFile,
+  selectZipPart,
   type ParsedModel,
 } from './lib/meshParser';
 import type { Locale } from './i18n/translations';
@@ -119,6 +120,10 @@ export function App() {
     }
   };
 
+  const handleSelectZipPart = (partId: string) => {
+    setModel((prev) => (prev ? selectZipPart(prev, partId) : prev));
+  };
+
   const handleSelectFilamentFromCatalog = (filamentId: string) => {
     setColors((prev) => {
       if (prev.length <= 1) return [{ filamentId, sharePercent: 100 }];
@@ -149,6 +154,7 @@ export function App() {
             locale={locale}
             onFileSelected={handleFileSelected}
             onLoadSample={handleLoadSample}
+            onSelectZipPart={handleSelectZipPart}
           />
         )}
 

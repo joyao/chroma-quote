@@ -6,6 +6,7 @@ import {
   Box,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   Copy,
   ExternalLink,
   Link2,
@@ -27,7 +28,10 @@ import type {
   QuoteResponse,
   SupportLevel,
 } from '../../shared/types';
-import { parseMakerWorldUrl } from '../../shared/makerworld';
+import {
+  parseMakerWorldSmartText,
+  parseMakerWorldUrl,
+} from '../../shared/makerworld';
 import type { ParsedModel } from '../lib/meshParser';
 import { inspectMakerWorldLink, requestQuote } from '../lib/api';
 import {
@@ -88,6 +92,7 @@ interface QuoteViewProps {
   locale: Locale;
   onFileSelected: (file: File) => void;
   onLoadSample: (kind: 'planter' | 'bracket') => void;
+  onSelectZipPart: (partId: string) => void;
 }
 
 export const QuoteView: React.FC<QuoteViewProps> = ({
@@ -100,6 +105,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   locale,
   onFileSelected,
   onLoadSample,
+  onSelectZipPart,
 }) => {
   const t = TRANSLATIONS[locale];
   const mwFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -284,14 +290,31 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }
   }, [model?.fileName, colors.length]);
 
-  const handleInspectMakerWorld = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!mwUrlInput.trim()) return;
+  const inspectMakerWorldInput = async (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return;
     setMwInspecting(true);
     setMwError(null);
+
+    const smart = parseMakerWorldSmartText(trimmed);
+    const targetUrl = smart ? smart.url : trimmed;
+
     try {
-      const data = await inspectMakerWorldLink(mwUrlInput.trim());
-      setMwData(data);
+      const data = await inspectMakerWorldLink(targetUrl);
+      const hasSmartStats = Boolean(
+        smart?.weightGrams &&
+          (smart.hours !== undefined || smart.mins !== undefined)
+      );
+
+      setMwData({
+        ...data,
+        title:
+          data.fetchedMetadata || !smart?.extractedTitle
+            ? data.title
+            : smart.extractedTitle,
+        fetchedMetadata: data.fetchedMetadata || hasSmartStats,
+      });
+
       if (data.profiles.length > 0) {
         const matched =
           data.profiles.find((p) => p.profileId === data.profileId) ||
@@ -305,6 +328,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         }
       } else {
         setMwSelectedProfileId('');
+        if (smart?.weightGrams) setMwWeightGrams(smart.weightGrams);
+        if (smart?.hours !== undefined) setMwHours(smart.hours);
+        if (smart?.mins !== undefined) setMwMins(smart.mins);
       }
     } catch (err) {
       setMwError(
@@ -314,6 +340,27 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       );
     } finally {
       setMwInspecting(false);
+    }
+  };
+
+  const handleInspectMakerWorld = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await inspectMakerWorldInput(mwUrlInput);
+  };
+
+  const handlePasteMakerWorld = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip && clip.trim()) {
+        setMwUrlInput(clip.trim());
+        await inspectMakerWorldInput(clip.trim());
+      }
+    } catch {
+      setMwError(
+        locale === 'zh-TW'
+          ? '無法自動讀取剪貼簿，請直接長按輸入框貼上連結。'
+          : 'Clipboard access denied — please paste directly into the field.'
+      );
     }
   };
 
@@ -602,21 +649,35 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             <form className="mw-input-row" onSubmit={handleInspectMakerWorld}>
               <input
                 id="input-makerworld-url"
-                type="url"
+                type="text"
                 className="input"
                 placeholder={t.mwPlaceholder}
                 value={mwUrlInput}
                 onChange={(e) => setMwUrlInput(e.target.value)}
                 required
               />
-              <button
-                type="submit"
-                id="btn-inspect-makerworld"
-                className="btn btn-primary"
-                disabled={mwInspecting}
-              >
-                <span>{mwInspecting ? t.mwParsing : t.mwParseBtn}</span>
-              </button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  id="btn-paste-makerworld"
+                  className="btn btn-secondary"
+                  disabled={mwInspecting}
+                  onClick={handlePasteMakerWorld}
+                  title={locale === 'zh-TW' ? '從剪貼簿一鍵貼上' : 'Paste from clipboard'}
+                >
+                  <ClipboardPaste size={15} />
+                  <span>{locale === 'zh-TW' ? '貼上' : 'Paste'}</span>
+                </button>
+                <button
+                  type="submit"
+                  id="btn-inspect-makerworld"
+                  className="btn btn-primary"
+                  style={{ flex: 1 }}
+                  disabled={mwInspecting}
+                >
+                  <span>{mwInspecting ? t.mwParsing : t.mwParseBtn}</span>
+                </button>
+              </div>
             </form>
 
             {mwError && (
@@ -772,7 +833,6 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   <input
                     ref={mwFileInputRef}
                     type="file"
-                    accept=".3mf,.stl,.obj"
                     style={{ display: 'none' }}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
@@ -885,6 +945,33 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               onFileSelected={onFileSelected}
               onLoadSample={onLoadSample}
             />
+
+            {model?.zipContext && model.zipContext.parts.length > 1 && (
+              <div className="surface-card card-section no-print" id="zip-parts-selector-card">
+                <div className="field">
+                  <label className="field-label" htmlFor="select-zip-part">
+                    <span>
+                      {t.zipPartsLabel} ({model.zipContext.archiveName})
+                    </span>
+                    <span className="badge badge-neutral mono">ZIP</span>
+                  </label>
+                  <select
+                    id="select-zip-part"
+                    className="select"
+                    value={model.zipContext.activePartId}
+                    onChange={(e) => onSelectZipPart(e.target.value)}
+                  >
+                    {model.zipContext.parts.map((part) => (
+                      <option key={part.id} value={part.id}>
+                        {part.id === '__ALL__'
+                          ? `${t.zipAllParts} (${model.zipContext!.parts.length - 1})`
+                          : `${part.label} (${part.model.dimensionsMm.x}×${part.model.dimensionsMm.y}×${part.model.dimensionsMm.z} mm)`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
 
             {model?.slicerMetadata && (
               <div className="bambu-3mf-banner" id="bambu-3mf-metadata-banner">
