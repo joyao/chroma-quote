@@ -1,0 +1,16 @@
+name = "chroma-quote-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Comma-separated allowed frontend origins (e.g. "https://joyao.github.io,http://localhost:5173")
+ALLOWED_ORIGINS = "https://joyao.github.io,http://localhost:5173,http://127.0.0.1:5173"
+
+# Bind your Cloudflare D1 database after running:
+#   npx wrangler d1 create chroma-quote-db
+# Then replace database_id below with the ID returned by Wrangler.
+[[d1_databases]]
+binding = "DB"
+database_name = "chroma-quote-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"

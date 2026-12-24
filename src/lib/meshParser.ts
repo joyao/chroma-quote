@@ -1,0 +1,626 @@
+import JSZip from 'jszip';
+import * as THREE from 'three';
+
+export interface ParsedModel {
+  fileName: string;
+  format: 'STL' | '3MF' | 'OBJ' | 'SAMPLE';
+  geometry: THREE.BufferGeometry;
+  volumeCm3: number;
+  surfaceAreaCm2: number;
+  dimensionsMm: {
+    x: number;
+    y: number;
+    z: number;
+  };
+  triangleCount: number;
+}
+
+function finalizeGeometry(
+  positions: Float32Array,
+  fileName: string,
+  format: ParsedModel['format']
+): ParsedModel {
+  const triCount = Math.floor(positions.length / 9);
+  if (triCount === 0) {
+    throw new Error('No 3D mesh triangles found in file.');
+  }
+
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity;
+  let maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+
+  for (let i = 0; i < triCount * 9; i += 3) {
+    const x = positions[i];
+    const y = positions[i + 1];
+    const z = positions[i + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+
+  const dimX = Math.max(0.1, maxX - minX);
+  const dimY = Math.max(0.1, maxY - minY);
+  const dimZ = Math.max(0.1, maxZ - minZ);
+
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+
+  // Convert CAD Z-up (X, Y, Z) -> Three.js Y-up (X, Z, -Y), centered on plate and resting at Y=0
+  // Compute signed volume and surface area in CAD mm coordinates
+  let signedVolumeMm3 = 0;
+  let surfaceAreaMm2 = 0;
+
+  const centeredPositions = new Float32Array(triCount * 9);
+
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 9;
+    const ax = positions[base] - cx;
+    const ay = positions[base + 1] - cy;
+    const az = positions[base + 2] - minZ;
+
+    const bx = positions[base + 3] - cx;
+    const by = positions[base + 4] - cy;
+    const bz = positions[base + 5] - minZ;
+
+    const cxp = positions[base + 6] - cx;
+    const cyp = positions[base + 7] - cy;
+    const czp = positions[base + 8] - minZ;
+
+    // Signed tetrahedron volume: a . (b x c) / 6
+    const bxcX = by * czp - bz * cyp;
+    const bxcY = bz * cxp - bx * czp;
+    const bxcZ = bx * cyp - by * cxp;
+    signedVolumeMm3 += (ax * bxcX + ay * bxcY + az * bxcZ) / 6;
+
+    // Triangle area: 0.5 * |(b - a) x (c - a)|
+    const abX = bx - ax,
+      abY = by - ay,
+      abZ = bz - az;
+    const acX = cxp - ax,
+      acY = cyp - ay,
+      acZ = czp - az;
+    const crX = abY * acZ - abZ * acY;
+    const crY = abZ * acX - abX * acZ;
+    const crZ = abX * acY - abY * acX;
+    surfaceAreaMm2 += 0.5 * Math.sqrt(crX * crX + crY * crY + crZ * crZ);
+
+    // Map CAD (x, y, z) -> Three.js (x, z, -y) so Z-up rests flat on Y=0
+    centeredPositions[base] = ax;
+    centeredPositions[base + 1] = az;
+    centeredPositions[base + 2] = -ay;
+
+    centeredPositions[base + 3] = bx;
+    centeredPositions[base + 4] = bz;
+    centeredPositions[base + 5] = -by;
+
+    centeredPositions[base + 6] = cxp;
+    centeredPositions[base + 7] = czp;
+    centeredPositions[base + 8] = -cyp;
+  }
+
+  let volumeCm3 = Math.abs(signedVolumeMm3) / 1000;
+  const surfaceAreaCm2 = surfaceAreaMm2 / 100;
+
+  // Fallback for open/non-manifold meshes with near-zero signed volume
+  const bboxVolCm3 = (dimX * dimY * dimZ) / 1000;
+  if (!Number.isFinite(volumeCm3) || volumeCm3 < bboxVolCm3 * 0.005) {
+    volumeCm3 = Math.max(0.2, bboxVolCm3 * 0.25);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute(
+    'position',
+    new THREE.BufferAttribute(centeredPositions, 3)
+  );
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  return {
+    fileName,
+    format,
+    geometry,
+    volumeCm3: Math.round(volumeCm3 * 100) / 100,
+    surfaceAreaCm2: Math.round(surfaceAreaCm2 * 100) / 100,
+    dimensionsMm: {
+      x: Math.round(dimX * 10) / 10,
+      y: Math.round(dimY * 10) / 10,
+      z: Math.round(dimZ * 10) / 10,
+    },
+    triangleCount: triCount,
+  };
+}
+
+function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
+  const view = new DataView(buffer);
+  const byteLength = buffer.byteLength;
+
+  // Check if binary STL: 80-byte header + 4-byte count + 50 bytes per triangle
+  let isBinary = false;
+  if (byteLength >= 84) {
+    const faceCount = view.getUint32(80, true);
+    const expectedSize = 84 + faceCount * 50;
+    if (expectedSize === byteLength && faceCount > 0) {
+      isBinary = true;
+    }
+  }
+
+  if (isBinary) {
+    const faceCount = view.getUint32(80, true);
+    const positions = new Float32Array(faceCount * 9);
+    let offset = 84;
+    for (let i = 0; i < faceCount; i++) {
+      // Skip 12-byte normal
+      offset += 12;
+      const base = i * 9;
+      for (let v = 0; v < 3; v++) {
+        positions[base + v * 3] = view.getFloat32(offset, true);
+        positions[base + v * 3 + 1] = view.getFloat32(offset + 4, true);
+        positions[base + v * 3 + 2] = view.getFloat32(offset + 8, true);
+        offset += 12;
+      }
+      // Skip 2-byte attribute count
+      offset += 2;
+    }
+    return finalizeGeometry(positions, fileName, 'STL');
+  }
+
+  // ASCII STL fallback
+  const text = new TextDecoder('utf-8').decode(buffer);
+  const vertexRegex =
+    /vertex\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g;
+  const coords: number[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = vertexRegex.exec(text)) !== null) {
+    coords.push(
+      parseFloat(match[1]),
+      parseFloat(match[2]),
+      parseFloat(match[3])
+    );
+  }
+  return finalizeGeometry(new Float32Array(coords), fileName, 'STL');
+}
+
+function parseObjText(text: string, fileName: string): ParsedModel {
+  const vertices: number[] = [];
+  const positions: number[] = [];
+
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    if (line.startsWith('v ')) {
+      const parts = line.split(/\s+/);
+      if (parts.length >= 4) {
+        vertices.push(
+          parseFloat(parts[1]),
+          parseFloat(parts[2]),
+          parseFloat(parts[3])
+        );
+      }
+    } else if (line.startsWith('f ')) {
+      const parts = line.split(/\s+/).slice(1);
+      const indices: number[] = [];
+      const vertexCount = vertices.length / 3;
+      for (const token of parts) {
+        const idxStr = token.split('/')[0];
+        let idx = parseInt(idxStr, 10);
+        if (Number.isNaN(idx)) continue;
+        if (idx < 0) idx = vertexCount + idx;
+        else idx = idx - 1;
+        if (idx >= 0 && idx < vertexCount) {
+          indices.push(idx);
+        }
+      }
+      // Fan triangulation for polygons (triangles, quads, n-gons)
+      for (let i = 1; i + 1 < indices.length; i++) {
+        const i0 = indices[0] * 3;
+        const i1 = indices[i] * 3;
+        const i2 = indices[i + 1] * 3;
+        positions.push(
+          vertices[i0],
+          vertices[i0 + 1],
+          vertices[i0 + 2],
+          vertices[i1],
+          vertices[i1 + 1],
+          vertices[i1 + 2],
+          vertices[i2],
+          vertices[i2 + 1],
+          vertices[i2 + 2]
+        );
+      }
+    }
+  }
+
+  return finalizeGeometry(new Float32Array(positions), fileName, 'OBJ');
+}
+
+function parse3mfTransform(attr: string | null): THREE.Matrix4 {
+  const mat = new THREE.Matrix4();
+  if (!attr) return mat;
+  const nums = attr
+    .trim()
+    .split(/\s+/)
+    .map((n) => parseFloat(n));
+  if (nums.length !== 12 || nums.some((n) => Number.isNaN(n))) return mat;
+
+  // 3MF 3x4 affine row-major matrix: m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32
+  // v' = [x y z 1] * M
+  const [m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32] = nums;
+  mat.set(
+    m00,
+    m10,
+    m20,
+    m30,
+    m01,
+    m11,
+    m21,
+    m31,
+    m02,
+    m12,
+    m22,
+    m32,
+    0,
+    0,
+    0,
+    1
+  );
+  return mat;
+}
+
+async function parse3mfBuffer(
+  buffer: ArrayBuffer,
+  fileName: string
+): Promise<ParsedModel> {
+  const zip = await JSZip.loadAsync(buffer);
+  const modelFiles = Object.keys(zip.files).filter((name) =>
+    name.toLowerCase().endsWith('.model')
+  );
+  if (modelFiles.length === 0) {
+    throw new Error('No .model mesh entry found inside 3MF archive.');
+  }
+
+  const domParser = new DOMParser();
+  const unitScaleMap: Record<string, number> = {
+    micron: 0.001,
+    millimeter: 1,
+    centimeter: 10,
+    inch: 25.4,
+    foot: 304.8,
+    meter: 1000,
+  };
+
+  interface MeshObj {
+    vertices: number[];
+    triangles: number[];
+    components: Array<{ objectId: string; transform: THREE.Matrix4 }>;
+  }
+
+  const objectsByFile = new Map<string, Map<string, MeshObj>>();
+  const buildItems: Array<{
+    file: string;
+    objectId: string;
+    transform: THREE.Matrix4;
+    unitScale: number;
+  }> = [];
+
+  for (const modelPath of modelFiles) {
+    const xmlText = await zip.files[modelPath].async('text');
+    const doc = domParser.parseFromString(xmlText, 'application/xml');
+    const modelEl = doc.getElementsByTagName('model')[0];
+    const unit = (modelEl?.getAttribute('unit') || 'millimeter').toLowerCase();
+    const unitScale = unitScaleMap[unit] ?? 1;
+
+    const objMap = new Map<string, MeshObj>();
+    const objectEls = doc.getElementsByTagName('object');
+    for (let i = 0; i < objectEls.length; i++) {
+      const objEl = objectEls[i];
+      const id = objEl.getAttribute('id');
+      if (!id) continue;
+
+      const verts: number[] = [];
+      const tris: number[] = [];
+      const components: Array<{ objectId: string; transform: THREE.Matrix4 }> = [];
+
+      const meshEl = objEl.getElementsByTagName('mesh')[0];
+      if (meshEl) {
+        const vEls = meshEl.getElementsByTagName('vertex');
+        for (let v = 0; v < vEls.length; v++) {
+          const el = vEls[v];
+          verts.push(
+            parseFloat(el.getAttribute('x') || '0'),
+            parseFloat(el.getAttribute('y') || '0'),
+            parseFloat(el.getAttribute('z') || '0')
+          );
+        }
+        const tEls = meshEl.getElementsByTagName('triangle');
+        for (let t = 0; t < tEls.length; t++) {
+          const el = tEls[t];
+          tris.push(
+            parseInt(el.getAttribute('v1') || '0', 10),
+            parseInt(el.getAttribute('v2') || '0', 10),
+            parseInt(el.getAttribute('v3') || '0', 10)
+          );
+        }
+      }
+
+      const compEls = objEl.getElementsByTagName('component');
+      for (let c = 0; c < compEls.length; c++) {
+        const comp = compEls[c];
+        const compId = comp.getAttribute('objectid');
+        if (compId) {
+          components.push({
+            objectId: compId,
+            transform: parse3mfTransform(comp.getAttribute('transform')),
+          });
+        }
+      }
+
+      objMap.set(id, { vertices: verts, triangles: tris, components });
+    }
+    objectsByFile.set(modelPath, objMap);
+
+    const buildEl = doc.getElementsByTagName('build')[0];
+    if (buildEl) {
+      const items = buildEl.getElementsByTagName('item');
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const objId = item.getAttribute('objectid');
+        if (objId) {
+          buildItems.push({
+            file: modelPath,
+            objectId: objId,
+            transform: parse3mfTransform(item.getAttribute('transform')),
+            unitScale,
+          });
+        }
+      }
+    }
+  }
+
+  const allPositions: number[] = [];
+  const tempVec = new THREE.Vector3();
+
+  const emitObject = (
+    fileKey: string,
+    objId: string,
+    parentMat: THREE.Matrix4,
+    unitScale: number,
+    depth = 0
+  ) => {
+    if (depth > 8) return;
+    let obj = objectsByFile.get(fileKey)?.get(objId);
+    if (!obj) {
+      // Bambu/Prusa 3MF files can reference sub-model objects across files
+      for (const map of objectsByFile.values()) {
+        if (map.has(objId)) {
+          obj = map.get(objId);
+          break;
+        }
+      }
+    }
+    if (!obj) return;
+
+    if (obj.triangles.length > 0 && obj.vertices.length > 0) {
+      for (let i = 0; i < obj.triangles.length; i += 3) {
+        const i0 = obj.triangles[i] * 3;
+        const i1 = obj.triangles[i + 1] * 3;
+        const i2 = obj.triangles[i + 2] * 3;
+
+        for (const idx of [i0, i1, i2]) {
+          tempVec.set(
+            obj.vertices[idx] * unitScale,
+            obj.vertices[idx + 1] * unitScale,
+            obj.vertices[idx + 2] * unitScale
+          );
+          tempVec.applyMatrix4(parentMat);
+          allPositions.push(tempVec.x, tempVec.y, tempVec.z);
+        }
+      }
+    }
+
+    for (const comp of obj.components) {
+      const nextMat = parentMat.clone().multiply(comp.transform);
+      emitObject(fileKey, comp.objectId, nextMat, unitScale, depth + 1);
+    }
+  };
+
+  if (buildItems.length > 0) {
+    for (const item of buildItems) {
+      emitObject(item.file, item.objectId, item.transform, item.unitScale);
+    }
+  }
+
+  // Fallback if build items referenced external p:path meshes not matched by ID
+  if (allPositions.length === 0) {
+    const identity = new THREE.Matrix4();
+    for (const [fileKey, objMap] of objectsByFile.entries()) {
+      for (const [objId, obj] of objMap.entries()) {
+        if (obj.triangles.length > 0) {
+          emitObject(fileKey, objId, identity, 1);
+        }
+      }
+    }
+  }
+
+  return finalizeGeometry(new Float32Array(allPositions), fileName, '3MF');
+}
+
+export async function parseModelFile(file: File): Promise<ParsedModel> {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'stl') {
+    const buf = await file.arrayBuffer();
+    return parseStlBuffer(buf, file.name);
+  }
+  if (ext === 'obj') {
+    const text = await file.text();
+    return parseObjText(text, file.name);
+  }
+  if (ext === '3mf') {
+    const buf = await file.arrayBuffer();
+    return parse3mfBuffer(buf, file.name);
+  }
+  throw new Error('Unsupported file format. Please upload .STL, .3MF, or .OBJ.');
+}
+
+/**
+ * Generates realistic built-in sample 3D models so visitors can test the
+ * estimator immediately with one click.
+ */
+export function createSampleModel(
+  kind: 'planter' | 'bracket'
+): ParsedModel {
+  if (kind === 'planter') {
+    // Fluted architectural desk planter (~78 x 78 x 86 mm)
+    const radialSegs = 64;
+    const heightSegs = 28;
+    const height = 86;
+    const baseR = 32;
+    const topR = 39;
+
+    const ringPoints = (z: number, radiusScale = 1) => {
+      const t = z / height;
+      const profileR = (baseR + (topR - baseR) * Math.pow(t, 0.75)) * radiusScale;
+      const pts: Array<[number, number, number]> = [];
+      for (let i = 0; i < radialSegs; i++) {
+        const angle = (i / radialSegs) * Math.PI * 2;
+        const flute = 1 + 0.055 * Math.sin(angle * 16 + t * 1.4);
+        const r = profileR * flute;
+        pts.push([Math.cos(angle) * r, Math.sin(angle) * r, z]);
+      }
+      return pts;
+    };
+
+    const positions: number[] = [];
+    const pushTri = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number]
+    ) => {
+      positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    };
+
+    const outerRings: Array<Array<[number, number, number]>> = [];
+    const innerRings: Array<Array<[number, number, number]>> = [];
+    for (let h = 0; h <= heightSegs; h++) {
+      const z = (h / heightSegs) * height;
+      outerRings.push(ringPoints(z, 1));
+      if (z >= 6) {
+        innerRings.push(ringPoints(z, 0.84));
+      }
+    }
+
+    // Outer wall
+    for (let h = 0; h < heightSegs; h++) {
+      const r0 = outerRings[h];
+      const r1 = outerRings[h + 1];
+      for (let i = 0; i < radialSegs; i++) {
+        const next = (i + 1) % radialSegs;
+        pushTri(r0[i], r0[next], r1[next]);
+        pushTri(r0[i], r1[next], r1[i]);
+      }
+    }
+
+    // Bottom cap
+    const bottomCenter: [number, number, number] = [0, 0, 0];
+    for (let i = 0; i < radialSegs; i++) {
+      const next = (i + 1) % radialSegs;
+      pushTri(bottomCenter, outerRings[0][next], outerRings[0][i]);
+    }
+
+    // Inner wall
+    for (let h = 0; h < innerRings.length - 1; h++) {
+      const r0 = innerRings[h];
+      const r1 = innerRings[h + 1];
+      for (let i = 0; i < radialSegs; i++) {
+        const next = (i + 1) % radialSegs;
+        pushTri(r0[i], r1[next], r0[next]);
+        pushTri(r0[i], r1[i], r1[next]);
+      }
+    }
+
+    // Inner floor
+    const innerFloorCenter: [number, number, number] = [0, 0, innerRings[0][0][2]];
+    for (let i = 0; i < radialSegs; i++) {
+      const next = (i + 1) % radialSegs;
+      pushTri(innerFloorCenter, innerRings[0][i], innerRings[0][next]);
+    }
+
+    // Top rim connecting outer top ring and inner top ring
+    const outerTop = outerRings[outerRings.length - 1];
+    const innerTop = innerRings[innerRings.length - 1];
+    for (let i = 0; i < radialSegs; i++) {
+      const next = (i + 1) % radialSegs;
+      pushTri(outerTop[i], outerTop[next], innerTop[next]);
+      pushTri(outerTop[i], innerTop[next], innerTop[i]);
+    }
+
+    return finalizeGeometry(
+      new Float32Array(positions),
+      'studio-fluted-planter.stl',
+      'SAMPLE'
+    );
+  }
+
+  // Mechanical L-Bracket / Headphone Desk Mount (~96 x 42 x 58 mm)
+  const positions: number[] = [];
+  const addBox = (
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number
+  ) => {
+    const p: Array<[number, number, number]> = [
+      [x0, y0, z0],
+      [x1, y0, z0],
+      [x1, y1, z0],
+      [x0, y1, z0],
+      [x0, y0, z1],
+      [x1, y0, z1],
+      [x1, y1, z1],
+      [x0, y1, z1],
+    ];
+    const faces = [
+      [0, 2, 1],
+      [0, 3, 2],
+      [4, 5, 6],
+      [4, 6, 7],
+      [0, 1, 5],
+      [0, 5, 4],
+      [2, 3, 7],
+      [2, 7, 6],
+      [1, 2, 6],
+      [1, 6, 5],
+      [3, 0, 4],
+      [3, 4, 7],
+    ];
+    for (const [a, b, c] of faces) {
+      positions.push(...p[a], ...p[b], ...p[c]);
+    }
+  };
+
+  // Base plate
+  addBox(0, 0, 0, 96, 42, 10);
+  // Vertical spine
+  addBox(0, 0, 10, 12, 42, 58);
+  // Top lip hook
+  addBox(12, 0, 48, 52, 42, 58);
+  // Side reinforcing gusset ribs
+  addBox(12, 0, 10, 44, 6, 30);
+  addBox(12, 36, 10, 44, 42, 30);
+
+  return finalizeGeometry(
+    new Float32Array(positions),
+    'desk-mount-bracket.stl',
+    'SAMPLE'
+  );
+}

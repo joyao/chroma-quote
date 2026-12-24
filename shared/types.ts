@@ -1,0 +1,190 @@
+export type MaterialType = 'PLA' | 'PETG' | 'ABS' | 'TPU' | 'ASA';
+
+export type FinishType =
+  | 'Matte'
+  | 'Glossy'
+  | 'Silk'
+  | 'Translucent'
+  | 'Sparkle';
+
+export type StockStatus = 'in_stock' | 'low_stock' | 'out_of_stock';
+
+export interface PublicFilament {
+  id: string;
+  name: string;
+  nameZh: string;
+  brand: string;
+  material: MaterialType;
+  finish: FinishType;
+  colorHex: string;
+  densityGPerCm3: number;
+  stockStatus: StockStatus;
+  active: boolean;
+  amsSlot?: number | null;
+  tags?: string[];
+}
+
+export interface AdminFilament extends PublicFilament {
+  costPerKgTwd: number;
+  totalGrams: number;
+  remainingGrams: number;
+  lowStockThresholdGrams: number;
+  notes?: string;
+}
+
+export interface PrinterBuildVolume {
+  name: string;
+  xMm: number;
+  yMm: number;
+  zMm: number;
+}
+
+export type ExtraFeeMode = 'fixed' | 'percent';
+
+export type ExtraFeeTrigger =
+  | 'always'
+  | 'supports'
+  | 'multicolor'
+  | 'large_print'
+  | 'selectable';
+
+export interface PublicExtraFee {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  trigger: 'selectable';
+  mode: ExtraFeeMode;
+  amount: number;
+}
+
+export interface AdminExtraFee {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  trigger: ExtraFeeTrigger;
+  mode: ExtraFeeMode;
+  amount: number;
+  enabled: boolean;
+  publicLabel?: string;
+  publicLabelZh?: string;
+}
+
+export interface PricingConfig {
+  printerName: string;
+  buildVolumeX: number;
+  buildVolumeY: number;
+  buildVolumeZ: number;
+  avgWattageW: number;
+  electricityRateTwdPerKwh: number;
+  machineRateTwdPerHour: number;
+  setupFeeTwd: number;
+  wasteFactorPercent: number;
+  failureBufferPercent: number;
+  profitMarginPercent: number;
+  minOrderPriceTwd: number;
+  volumetricFlowMm3PerSec: number;
+  heatupMinutes: number;
+  amsPurgeGramsPerSwap: number;
+  amsSwapSeconds: number;
+  amsPrimeTowerGrams: number;
+  showDetailedBreakdown: boolean;
+  currency: 'TWD';
+}
+
+export interface PublicCatalogResponse {
+  printer: PrinterBuildVolume;
+  filaments: PublicFilament[];
+  selectableFees: PublicExtraFee[];
+  showDetailedBreakdown: boolean;
+  currency: 'TWD';
+}
+
+export type SupportLevel = 'none' | 'light' | 'heavy';
+
+export interface ColorAllocationInput {
+  filamentId: string;
+  sharePercent: number;
+}
+
+export interface QuoteRequest {
+  fileName: string;
+  volumeCm3: number;
+  surfaceAreaCm2: number;
+  dimensionsMm: {
+    x: number;
+    y: number;
+    z: number;
+  };
+  scalePercent: number;
+  quantity: number;
+  layerHeightMm: number;
+  infillPercent: number;
+  wallLoops: number;
+  supports: SupportLevel;
+  colors: ColorAllocationInput[];
+  colorChanges: number;
+  selectedExtraFeeIds: string[];
+}
+
+export interface PerColorUsage {
+  filamentId: string;
+  name: string;
+  nameZh: string;
+  brand: string;
+  material: MaterialType;
+  colorHex: string;
+  modelGrams: number;
+  purgeGrams: number;
+  totalGrams: number;
+  materialCostTwd: number;
+  stockCheck: 'ok' | 'low' | 'insufficient';
+  shortageGrams?: number;
+}
+
+export interface AppliedExtraFee {
+  id: string;
+  name: string;
+  nameZh: string;
+  trigger: ExtraFeeTrigger;
+  amountTwd: number;
+}
+
+export interface QuoteBreakdown {
+  materialCostTwd: number;
+  purgeWasteCostTwd: number;
+  electricityCostTwd: number;
+  machineCostTwd: number;
+  setupFeeTwd: number;
+  extraFeesTwd: number;
+  failureBufferTwd: number;
+  profitMarginTwd: number;
+  subtotalBeforeMinTwd: number;
+  minOrderApplied: boolean;
+  totalTwd: number;
+  unitPriceTwd: number;
+}
+
+export interface QuoteResponse {
+  fitsBuildPlate: boolean;
+  scaledDimensionsMm: { x: number; y: number; z: number };
+  estimatedWeightGrams: number;
+  modelWeightGrams: number;
+  purgeWeightGrams: number;
+  estimatedPrintHours: number;
+  perColorUsage: PerColorUsage[];
+  appliedExtraFees: AppliedExtraFee[];
+  breakdown: QuoteBreakdown;
+  showDetailedBreakdown: boolean;
+  overallStockStatus: 'ok' | 'low' | 'insufficient';
+  currency: 'TWD';
+}
+
+export interface AdminDataResponse {
+  filaments: AdminFilament[];
+  pricing: PricingConfig;
+  extraFees: AdminExtraFee[];
+}

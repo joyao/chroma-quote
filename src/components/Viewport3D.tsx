@@ -1,0 +1,567 @@
+import React, { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  Box,
+  CheckCircle2,
+  AlertTriangle,
+  Grid3X3,
+  RotateCcw,
+  Upload,
+  Sparkles,
+} from 'lucide-react';
+import type {
+  FinishType,
+  PrinterBuildVolume,
+  PublicFilament,
+} from '../../shared/types';
+import type { ParsedModel } from '../lib/meshParser';
+import type { Locale } from '../i18n/translations';
+import { TRANSLATIONS } from '../i18n/translations';
+
+interface Viewport3DProps {
+  model: ParsedModel | null;
+  selectedFilaments: Array<{ filament: PublicFilament; sharePercent: number }>;
+  scalePercent: number;
+  printer: PrinterBuildVolume;
+  fitsBuildPlate: boolean;
+  scaledDimensionsMm: { x: number; y: number; z: number } | null;
+  parsing: boolean;
+  error: string | null;
+  locale: Locale;
+  onFileSelected: (file: File) => void;
+  onLoadSample: (kind: 'planter' | 'bracket') => void;
+}
+
+function buildMaterialForFilament(
+  hex: string,
+  finish: FinishType,
+  wireframe: boolean,
+  useVertexColors: boolean
+): THREE.MeshPhysicalMaterial {
+  const baseColor = useVertexColors ? 0xffffff : hex;
+
+  switch (finish) {
+    case 'Silk':
+      return new THREE.MeshPhysicalMaterial({
+        color: baseColor,
+        vertexColors: useVertexColors,
+        roughness: 0.24,
+        metalness: 0.58,
+        clearcoat: 0.45,
+        clearcoatRoughness: 0.18,
+        wireframe,
+      });
+    case 'Glossy':
+      return new THREE.MeshPhysicalMaterial({
+        color: baseColor,
+        vertexColors: useVertexColors,
+        roughness: 0.22,
+        metalness: 0.05,
+        clearcoat: 0.65,
+        clearcoatRoughness: 0.16,
+        wireframe,
+      });
+    case 'Translucent':
+      return new THREE.MeshPhysicalMaterial({
+        color: baseColor,
+        vertexColors: useVertexColors,
+        roughness: 0.18,
+        metalness: 0.0,
+        transparent: true,
+        opacity: 0.76,
+        clearcoat: 0.5,
+        wireframe,
+      });
+    case 'Sparkle':
+      return new THREE.MeshPhysicalMaterial({
+        color: baseColor,
+        vertexColors: useVertexColors,
+        roughness: 0.46,
+        metalness: 0.34,
+        clearcoat: 0.3,
+        wireframe,
+      });
+    case 'Matte':
+    default:
+      return new THREE.MeshPhysicalMaterial({
+        color: baseColor,
+        vertexColors: useVertexColors,
+        roughness: 0.84,
+        metalness: 0.02,
+        clearcoat: 0.04,
+        wireframe,
+      });
+  }
+}
+
+function applyAmsBandColors(
+  baseGeom: THREE.BufferGeometry,
+  filaments: Array<{ filament: PublicFilament; sharePercent: number }>
+): THREE.BufferGeometry {
+  const geom = baseGeom.clone();
+  if (filaments.length <= 1) return geom;
+
+  const pos = geom.getAttribute('position');
+  geom.computeBoundingBox();
+  const minY = geom.boundingBox?.min.y ?? 0;
+  const maxY = geom.boundingBox?.max.y ?? 1;
+  const spanY = Math.max(0.001, maxY - minY);
+
+  const totalShare =
+    filaments.reduce((acc, item) => acc + Math.max(1, item.sharePercent), 0) || 100;
+  const thresholds: Array<{ maxT: number; color: THREE.Color }> = [];
+  let accum = 0;
+  for (const item of filaments) {
+    accum += Math.max(1, item.sharePercent) / totalShare;
+    thresholds.push({ maxT: accum, color: new THREE.Color(item.filament.colorHex) });
+  }
+
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    const t = Math.max(0, Math.min(1, (y - minY) / spanY));
+    const bucket =
+      thresholds.find((entry) => t <= entry.maxT) ||
+      thresholds[thresholds.length - 1];
+    colors[i * 3] = bucket.color.r;
+    colors[i * 3 + 1] = bucket.color.g;
+    colors[i * 3 + 2] = bucket.color.b;
+  }
+
+  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return geom;
+}
+
+export const Viewport3D: React.FC<Viewport3DProps> = ({
+  model,
+  selectedFilaments,
+  scalePercent,
+  printer,
+  fitsBuildPlate,
+  scaledDimensionsMm,
+  parsing,
+  error,
+  locale,
+  onFileSelected,
+  onLoadSample,
+}) => {
+  const t = TRANSLATIONS[locale];
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const meshGroupRef = useRef<THREE.Group | null>(null);
+  const plateGroupRef = useRef<THREE.Group | null>(null);
+
+  const [wireframe, setWireframe] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+
+  // Initialize Three.js studio scene once
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#eceae3');
+    sceneRef.current = scene;
+
+    const width = container.clientWidth || 640;
+    const height = container.clientHeight || 480;
+
+    const camera = new THREE.PerspectiveCamera(40, width / height, 1, 2500);
+    camera.position.set(220, 175, 250);
+    cameraRef.current = camera;
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(width, height);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+
+    container.innerHTML = '';
+    container.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+    controls.maxPolarAngle = Math.PI * 0.495;
+    controls.minDistance = 40;
+    controls.maxDistance = 900;
+    controls.target.set(0, 35, 0);
+    controlsRef.current = controls;
+
+    // 3-point industrial studio lighting
+    const hemi = new THREE.HemisphereLight(0xffffff, 0xd4cfc4, 0.95);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xfffaf2, 1.55);
+    keyLight.position.set(160, 290, 180);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.near = 20;
+    keyLight.shadow.camera.far = 900;
+    const d = 180;
+    keyLight.shadow.camera.left = -d;
+    keyLight.shadow.camera.right = d;
+    keyLight.shadow.camera.top = d;
+    keyLight.shadow.camera.bottom = -d;
+    keyLight.shadow.bias = -0.0005;
+    scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(0xe5edf8, 0.6);
+    fillLight.position.set(-190, 140, -140);
+    scene.add(fillLight);
+
+    const rimLight = new THREE.DirectionalLight(0xffffff, 0.45);
+    rimLight.position.set(0, 120, -240);
+    scene.add(rimLight);
+
+    const plateGroup = new THREE.Group();
+    plateGroupRef.current = plateGroup;
+    scene.add(plateGroup);
+
+    const meshGroup = new THREE.Group();
+    meshGroupRef.current = meshGroup;
+    scene.add(meshGroup);
+
+    let animId = 0;
+    const animate = () => {
+      animId = requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    const resizeObserver = new ResizeObserver(() => {
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w > 0 && h > 0) {
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
+      }
+    });
+    resizeObserver.observe(container);
+
+    return () => {
+      cancelAnimationFrame(animId);
+      resizeObserver.disconnect();
+      controls.dispose();
+      renderer.dispose();
+    };
+  }, []);
+
+  // Build plate & printer volume guide
+  useEffect(() => {
+    const plateGroup = plateGroupRef.current;
+    if (!plateGroup) return;
+
+    while (plateGroup.children.length > 0) {
+      const child = plateGroup.children.pop()!;
+      plateGroup.remove(child);
+    }
+
+    const plateW = printer.xMm;
+    const plateD = printer.yMm;
+    const plateH = printer.zMm;
+
+    // Textured PEI-inspired plate slab
+    const plateGeom = new THREE.BoxGeometry(plateW, 3, plateD);
+    const plateMat = new THREE.MeshStandardMaterial({
+      color: '#2b2d31',
+      roughness: 0.78,
+      metalness: 0.12,
+    });
+    const plateMesh = new THREE.Mesh(plateGeom, plateMat);
+    plateMesh.position.y = -1.55;
+    plateMesh.receiveShadow = true;
+    plateGroup.add(plateMesh);
+
+    // Calibrated drafting grid on top of build plate
+    const gridSize = Math.max(plateW, plateD);
+    const divisions = Math.round(gridSize / 16);
+    const grid = new THREE.GridHelper(gridSize, divisions, 0x52565e, 0x3b3e45);
+    grid.position.y = 0.05;
+    grid.scale.set(plateW / gridSize, 1, plateD / gridSize);
+    plateGroup.add(grid);
+
+    // Subtle build-volume bounding frame
+    const boxGeom = new THREE.BoxGeometry(plateW, plateH, plateD);
+    const edges = new THREE.EdgesGeometry(boxGeom);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: fitsBuildPlate ? 0x9c988e : 0xbe123c,
+      transparent: true,
+      opacity: fitsBuildPlate ? 0.35 : 0.75,
+    });
+    const frame = new THREE.LineSegments(edges, lineMat);
+    frame.position.y = plateH / 2;
+    plateGroup.add(frame);
+  }, [printer.xMm, printer.yMm, printer.zMm, fitsBuildPlate]);
+
+  // Update active 3D model mesh, scale, and filament shader
+  useEffect(() => {
+    const meshGroup = meshGroupRef.current;
+    if (!meshGroup) return;
+
+    while (meshGroup.children.length > 0) {
+      const child = meshGroup.children.pop() as THREE.Mesh;
+      if (child.geometry) child.geometry.dispose();
+      if (Array.isArray(child.material)) {
+        child.material.forEach((m) => m.dispose());
+      } else if (child.material) {
+        child.material.dispose();
+      }
+      meshGroup.remove(child);
+    }
+
+    if (!model) return;
+
+    const primary = selectedFilaments[0]?.filament;
+    const isMulticolor = selectedFilaments.length > 1;
+    const geom = isMulticolor
+      ? applyAmsBandColors(model.geometry, selectedFilaments)
+      : model.geometry.clone();
+
+    const material = buildMaterialForFilament(
+      primary?.colorHex || '#c75b39',
+      primary?.finish || 'Matte',
+      wireframe,
+      isMulticolor
+    );
+
+    const mesh = new THREE.Mesh(geom, material);
+    const scale = Math.max(0.1, scalePercent / 100);
+    mesh.scale.setScalar(scale);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    meshGroup.add(mesh);
+  }, [model, selectedFilaments, scalePercent, wireframe]);
+
+  const focusCameraOnModel = () => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+
+    if (!model) {
+      camera.position.set(220, 175, 250);
+      controls.target.set(0, 35, 0);
+      controls.update();
+      return;
+    }
+
+    const scale = Math.max(0.1, scalePercent / 100);
+    const w = model.dimensionsMm.x * scale;
+    const d = model.dimensionsMm.y * scale;
+    const h = model.dimensionsMm.z * scale;
+    const radius = Math.max(w, d, h) * 0.65;
+    const dist = Math.max(115, radius * 2.6);
+
+    controls.target.set(0, h * 0.45, 0);
+    camera.position.set(dist * 0.85, Math.max(65, h * 0.9 + dist * 0.45), dist * 0.95);
+    controls.update();
+  };
+
+  // Auto-frame camera whenever a new model is loaded
+  useEffect(() => {
+    focusCameraOnModel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model]);
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragActive(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) onFileSelected(file);
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onFileSelected(file);
+      e.target.value = '';
+    }
+  };
+
+  const dims = scaledDimensionsMm || model?.dimensionsMm || null;
+
+  return (
+    <div className="viewport-card">
+      <input
+        ref={fileInputRef}
+        id="model-file-input"
+        type="file"
+        accept=".stl,.3mf,.obj"
+        style={{ display: 'none' }}
+        onChange={handleFileChange}
+      />
+
+      <div
+        className={`viewport-canvas-wrap ${dragActive ? 'drag-active' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragActive(true);
+        }}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={handleDrop}
+      >
+        <div className="viewport-top-bar">
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <span className="viewport-chip">
+              <Box size={13} />
+              <span>
+                {printer.name} ({printer.xMm}×{printer.yMm}×{printer.zMm})
+              </span>
+            </span>
+
+            {model && (
+              <span
+                className={`viewport-chip ${fitsBuildPlate ? 'ok' : 'danger'}`}
+              >
+                {fitsBuildPlate ? (
+                  <CheckCircle2 size={13} />
+                ) : (
+                  <AlertTriangle size={13} />
+                )}
+                <span>{fitsBuildPlate ? t.fitsPlate : t.exceedsPlate}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="viewport-toolbar">
+            {model && (
+              <>
+                <button
+                  type="button"
+                  id="btn-replace-model"
+                  className="icon-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload size={13} />
+                  <span>{t.replaceFile}</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-toggle-wireframe"
+                  className={`icon-btn ${wireframe ? 'active' : ''}`}
+                  onClick={() => setWireframe((v) => !v)}
+                >
+                  <Grid3X3 size={13} />
+                  <span>{t.wireframe}</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-reset-camera"
+                  className="icon-btn"
+                  onClick={focusCameraOnModel}
+                >
+                  <RotateCcw size={13} />
+                  <span>{t.resetCamera}</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
+
+        {!model && (
+          <div className="upload-overlay">
+            <div className="upload-box">
+              <div className="upload-icon-wrap">
+                <Upload size={22} />
+              </div>
+              <h2 className="upload-title">{t.uploadTitle}</h2>
+              <p className="upload-sub">{t.uploadSubtitle}</p>
+
+              {error && (
+                <div
+                  className="stock-banner insufficient"
+                  style={{ marginBottom: 14, textAlign: 'left' }}
+                >
+                  <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <div className="upload-actions">
+                <button
+                  type="button"
+                  id="btn-upload-model"
+                  className="btn btn-primary"
+                  disabled={parsing}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload size={15} />
+                  <span>{parsing ? t.parsingModel : t.uploadButton}</span>
+                </button>
+
+                <div className="sample-row">
+                  <button
+                    type="button"
+                    id="btn-sample-planter"
+                    className="btn btn-secondary btn-sm"
+                    disabled={parsing}
+                    onClick={() => onLoadSample('planter')}
+                  >
+                    <Sparkles size={13} />
+                    <span>{t.loadSamplePlanter}</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-sample-bracket"
+                    className="btn btn-secondary btn-sm"
+                    disabled={parsing}
+                    onClick={() => onLoadSample('bracket')}
+                  >
+                    <Box size={13} />
+                    <span>{t.loadSampleBracket}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Model Geometry Telemetry */}
+      <div className="telemetry-bar">
+        <div className="telemetry-cell">
+          <span className="telemetry-label">FILE</span>
+          <span className="telemetry-value" title={model?.fileName || '-'}>
+            {model ? model.fileName : '—'}
+          </span>
+        </div>
+        <div className="telemetry-cell">
+          <span className="telemetry-label">{t.dimensions}</span>
+          <span className="telemetry-value">
+            {dims ? `${dims.x} × ${dims.y} × ${dims.z}` : '—'}
+          </span>
+        </div>
+        <div className="telemetry-cell">
+          <span className="telemetry-label">{t.volume}</span>
+          <span className="telemetry-value">
+            {model
+              ? `${(
+                  model.volumeCm3 * Math.pow(scalePercent / 100, 3)
+                ).toFixed(1)} cm³`
+              : '—'}
+          </span>
+        </div>
+        <div className="telemetry-cell">
+          <span className="telemetry-label">{t.triangles}</span>
+          <span className="telemetry-value">
+            {model ? model.triangleCount.toLocaleString('en-US') : '—'}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
