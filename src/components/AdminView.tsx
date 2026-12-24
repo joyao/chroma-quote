@@ -797,6 +797,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </p>
                 <div className="coupon-waiver-grid">
                   {[
+                    ...[
+                      { id: 'core:machine', label: t.machineCost },
+                      { id: 'core:setup', label: t.setupFee },
+                      { id: 'core:failure_buffer', label: t.failureBuffer },
+                      { id: 'core:profit_margin', label: t.profitMargin },
+                    ].map((c) => ({ ...c, meta: t.couponWaiveCoreGroup })),
                     ...adminData.extraFees.map((f) => ({
                       id: f.id,
                       label: locale === 'zh-TW' ? f.nameZh : f.name,
@@ -918,7 +924,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
                               if (fee) return locale === 'zh-TW' ? fee.nameZh : fee.name;
                               const ctrl = (adminData.providerControls || []).find((x) => x.id === id);
                               if (ctrl) return locale === 'zh-TW' ? ctrl.nameZh : ctrl.name;
-                              return id;
+                              const coreLabels: Record<string, string> = {
+                                'core:machine': t.machineCost,
+                                'core:setup': t.setupFee,
+                                'core:failure_buffer': t.failureBuffer,
+                                'core:profit_margin': t.profitMargin,
+                              };
+                              return coreLabels[id] || id;
                             })
                             .join('、')}
                         </div>

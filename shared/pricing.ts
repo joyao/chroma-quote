@@ -610,19 +610,41 @@ export function calculateServerQuote(
     ? roundMoney(pricing.minOrderPriceTwd)
     : subtotalBeforeMinTwd;
 
-  // Same pricing chain with some add-ons removed (used by coupons that waive add-ons)
-  const totalWithoutFees = (waivedRawTotal: number): number => {
-    const prod = baseProductionCost + Math.max(0, extraFeesRaw - waivedRawTotal);
-    const withBuffer = prod * (1 + Math.max(0, pricing.failureBufferPercent) / 100);
-    const sub = roundMoney(withBuffer * (1 + Math.max(0, pricing.profitMarginPercent) / 100));
+  // Core cost components a coupon may waive (material & electricity are never waivable)
+  const coreWaivables: WaivedFee[] = [
+    { id: CORE_WAIVER_IDS.machine, name: 'Machine & Wear', nameZh: '機台折舊與工時費', amountTwd: roundMoney(machineCostRaw) },
+    { id: CORE_WAIVER_IDS.setup, name: 'Prep & Setup Fee', nameZh: '切片整備與上機費', amountTwd: roundMoney(setupFeeRaw) },
+    { id: CORE_WAIVER_IDS.failureBuffer, name: 'Failure-Rate Buffer', nameZh: '列印風險與良率緩衝', amountTwd: roundMoney(failureBufferRaw) },
+    { id: CORE_WAIVER_IDS.profitMargin, name: 'Studio Margin', nameZh: '製作與技術服務利潤', amountTwd: roundMoney(profitMarginRaw) },
+  ].filter((c) => c.amountTwd > 0);
+
+  // Same pricing chain with the waived items removed (buffer & margin shrink accordingly)
+  const totalWithout = (ids: Set<string>): number => {
+    const waivedFeeRaw = appliedExtraFees
+      .filter((f) => ids.has(f.id))
+      .reduce((acc, f) => acc + f.amountTwd, 0);
+    const prod =
+      materialCostRaw +
+      purgeWasteCostRaw +
+      electricityCostRaw +
+      (ids.has(CORE_WAIVER_IDS.machine) ? 0 : machineCostRaw) +
+      (ids.has(CORE_WAIVER_IDS.setup) ? 0 : setupFeeRaw) +
+      Math.max(0, extraFeesRaw - waivedFeeRaw);
+    const buffer = ids.has(CORE_WAIVER_IDS.failureBuffer)
+      ? 0
+      : prod * (Math.max(0, pricing.failureBufferPercent) / 100);
+    const margin = ids.has(CORE_WAIVER_IDS.profitMargin)
+      ? 0
+      : (prod + buffer) * (Math.max(0, pricing.profitMarginPercent) / 100);
+    const sub = roundMoney(prod + buffer + margin);
     return sub < pricing.minOrderPriceTwd ? roundMoney(pricing.minOrderPriceTwd) : sub;
   };
   const couponResult = evaluateCoupon(
     req.couponCode,
     totalBeforeDiscountTwd,
     coupons,
-    appliedExtraFees,
-    totalWithoutFees
+    [...appliedExtraFees, ...coreWaivables],
+    totalWithout
   );
   const waivedIdSet = new Set((couponResult.appliedCoupon?.waivedFees || []).map((w) => w.id));
   for (const fee of appliedExtraFees) {
@@ -685,6 +707,14 @@ function couponExpired(expiresAt: string | null | undefined, now: Date): boolean
   return Number.isFinite(ts) && ts < now.getTime();
 }
 
+/** Waiver IDs for core cost components (material & electricity are intentionally not waivable) */
+export const CORE_WAIVER_IDS = {
+  machine: 'core:machine',
+  setup: 'core:setup',
+  failureBuffer: 'core:failure_buffer',
+  profitMargin: 'core:profit_margin',
+} as const;
+
 /** True when a waiver ID matches an applied fee (provider select options are "ctrlId:optId"). */
 function waiverMatches(waiverId: string, feeId: string): boolean {
   return feeId === waiverId || feeId.startsWith(`${waiverId}:`);
@@ -699,8 +729,8 @@ export function evaluateCoupon(
   code: string | undefined,
   totalTwd: number,
   coupons: AdminCoupon[],
-  appliedFees: AppliedExtraFee[] = [],
-  totalWithoutFees?: (waivedRawTotal: number) => number,
+  waivableItems: Array<{ id: string; name: string; nameZh: string; amountTwd: number }> = [],
+  totalWithout?: (waivedIds: Set<string>) => number,
   now: Date = new Date()
 ): {
   appliedCoupon?: AppliedCoupon;
@@ -718,13 +748,13 @@ export function evaluateCoupon(
 
   // 1) Waived add-ons
   const waiverIds = (coupon.waivedFeeIds || []).map(String).filter(Boolean);
-  const waivedFees: WaivedFee[] = appliedFees
+  const waivedFees: WaivedFee[] = waivableItems
     .filter((f) => waiverIds.some((w) => waiverMatches(w, f.id)))
     .map((f) => ({ id: f.id, name: f.name, nameZh: f.nameZh, amountTwd: f.amountTwd }));
   const waivedRaw = waivedFees.reduce((acc, f) => acc + f.amountTwd, 0);
   const totalAfterWaive =
-    waivedRaw > 0 && totalWithoutFees
-      ? Math.min(totalTwd, totalWithoutFees(waivedRaw))
+    waivedRaw > 0 && totalWithout
+      ? Math.min(totalTwd, totalWithout(new Set(waivedFees.map((f) => f.id))))
       : Math.max(0, totalTwd - waivedRaw);
   const waivedDiscount = roundMoney(Math.max(0, totalTwd - totalAfterWaive));
 

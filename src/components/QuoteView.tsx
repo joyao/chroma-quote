@@ -815,6 +815,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     setAppliedCouponCode('');
   };
 
+  const isCoreWaived = (id: string) =>
+    Boolean(quote?.appliedCoupon?.waivedFees?.some((w) => w.id === id));
+
   const couponStatusMessage = (() => {
     if (!quote || !appliedCouponCode || !quote.couponStatus) return null;
     switch (quote.couponStatus) {
@@ -2745,12 +2748,22 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                         <td>{formatTwd(quote.breakdown.electricityCostTwd)}</td>
                       </tr>
                       <tr>
-                        <td>{t.machineCost}</td>
-                        <td>{formatTwd(quote.breakdown.machineCostTwd)}</td>
+                        <td>
+                          {t.machineCost}
+                          {isCoreWaived('core:machine') && <span className="fee-waived-badge">{t.couponWaivedBadge}</span>}
+                        </td>
+                        <td className={isCoreWaived('core:machine') ? 'core-waived' : undefined}>
+                          {formatTwd(quote.breakdown.machineCostTwd)}
+                        </td>
                       </tr>
                       <tr>
-                        <td>{t.setupFee}</td>
-                        <td>{formatTwd(quote.breakdown.setupFeeTwd)}</td>
+                        <td>
+                          {t.setupFee}
+                          {isCoreWaived('core:setup') && <span className="fee-waived-badge">{t.couponWaivedBadge}</span>}
+                        </td>
+                        <td className={isCoreWaived('core:setup') ? 'core-waived' : undefined}>
+                          {formatTwd(quote.breakdown.setupFeeTwd)}
+                        </td>
                       </tr>
                       {quote.breakdown.extraFeesTwd > 0 && (
                         <>
@@ -2770,12 +2783,22 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                         </>
                       )}
                       <tr>
-                        <td>{t.failureBuffer}</td>
-                        <td>{formatTwd(quote.breakdown.failureBufferTwd)}</td>
+                        <td>
+                          {t.failureBuffer}
+                          {isCoreWaived('core:failure_buffer') && <span className="fee-waived-badge">{t.couponWaivedBadge}</span>}
+                        </td>
+                        <td className={isCoreWaived('core:failure_buffer') ? 'core-waived' : undefined}>
+                          {formatTwd(quote.breakdown.failureBufferTwd)}
+                        </td>
                       </tr>
                       <tr>
-                        <td>{t.profitMargin}</td>
-                        <td>{formatTwd(quote.breakdown.profitMarginTwd)}</td>
+                        <td>
+                          {t.profitMargin}
+                          {isCoreWaived('core:profit_margin') && <span className="fee-waived-badge">{t.couponWaivedBadge}</span>}
+                        </td>
+                        <td className={isCoreWaived('core:profit_margin') ? 'core-waived' : undefined}>
+                          {formatTwd(quote.breakdown.profitMarginTwd)}
+                        </td>
                       </tr>
                       {quote.appliedCoupon && (
                         <tr className="breakdown-discount-row" id="breakdown-discount-row">

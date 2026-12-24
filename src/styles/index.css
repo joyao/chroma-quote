@@ -2200,3 +2200,8 @@ textarea {
   white-space: nowrap;
   padding-left: 10px;
 }
+
+.breakdown-table td.core-waived {
+  text-decoration: line-through;
+  color: var(--ink-muted);
+}
