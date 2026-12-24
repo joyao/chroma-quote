@@ -206,13 +206,36 @@ export interface MakerWorldInspectResponse {
   profiles: MakerWorldProfileSummary[];
 }
 
+export interface SlicerFilamentGrams {
+  filamentId: string;
+  /** Exact grams for this filament from the slicer (already includes its own flush/purge + prime tower share) */
+  grams: number;
+}
+
 export interface DirectSlicerMetrics {
   weightGrams: number;
   printHours: number;
   sourceUrl?: string;
   modelTitle?: string;
   profileName?: string;
+  /** Per-filament exact grams from a sliced Bambu .3mf (slice_info.config used_g per AMS slot) */
+  perFilamentGrams?: SlicerFilamentGrams[];
+  /** Plates in the original sliced project (e.g. a MakerWorld .3mf with 3 plates) */
+  originalPlates?: number;
+  /** Plates after re-packing objects together on the A1 bed (≤ originalPlates) */
+  targetPlates?: number;
+  /** Footprint of ONE copy of the whole job (used to fit multiple copies on one plate) */
+  footprintMm?: { x: number; y: number };
 }
+
+/** One AMS color change: the nozzle switches FROM one filament TO another (the incoming filament is flushed) */
+export interface SwapTransitionInput {
+  fromFilamentId: string;
+  toFilamentId: string;
+  count: number;
+}
+
+export type PurgeMethod = 'weighted_transitions' | 'slicer_exact' | 'none';
 
 export interface QuoteRequest {
   fileName: string;
@@ -231,6 +254,8 @@ export interface QuoteRequest {
   supports: SupportLevel;
   colors: ColorAllocationInput[];
   colorChanges: number;
+  /** Optional exact from→to swap list (e.g. simulated from part Z-overlap). Falls back to a cyclic AMS order. */
+  swapTransitions?: SwapTransitionInput[];
   selectedExtraFeeIds: string[];
   selectedControls?: Record<string, string | boolean>;
   directMetrics?: DirectSlicerMetrics;
@@ -247,6 +272,10 @@ export interface PerColorUsage {
   purgeGrams: number;
   totalGrams: number;
   materialCostTwd: number;
+  /** Purge cost portion for this filament (its own price per gram × its purge grams) */
+  purgeCostTwd?: number;
+  /** How many times this filament is swapped IN (flushed into the nozzle) */
+  swapInCount?: number;
   stockCheck: 'ok' | 'low' | 'insufficient';
   shortageGrams?: number;
 }
@@ -280,6 +309,13 @@ export interface QuoteResponse {
   estimatedWeightGrams: number;
   modelWeightGrams: number;
   purgeWeightGrams: number;
+  purgeMethod?: PurgeMethod;
+  totalSwaps?: number;
+  primeTowerUsed?: boolean;
+  /** Number of print runs (plates) this quote assumes */
+  platesUsed?: number;
+  /** Copies of the job that fit on one plate */
+  copiesPerPlate?: number;
   estimatedPrintHours: number;
   perColorUsage: PerColorUsage[];
   appliedExtraFees: AppliedExtraFee[];

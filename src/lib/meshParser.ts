@@ -14,6 +14,8 @@ export interface Slicer3mfMetadata {
   totalPrintSeconds: number;
   plateCount: number;
   filaments: Slicer3mfFilament[];
+  /** Print sequence saved in Bambu Studio project settings (default: by layer) */
+  printSequence?: 'by_layer' | 'by_object';
 }
 
 export interface ZipPartOption {
@@ -28,6 +30,8 @@ export interface ZipArchiveContext {
   activePartId: string;
 }
 
+export type ComponentHierarchy = 'single' | 'parts' | 'objects';
+
 export interface ModelComponent {
   id: string;
   name: string;
@@ -38,6 +42,11 @@ export interface ModelComponent {
     y: number;
     z: number;
   };
+  zRangeMm?: {
+    min: number;
+    max: number;
+  };
+  defaultSlotIndex?: number;
 }
 
 export interface ParsedModel {
@@ -52,7 +61,13 @@ export interface ParsedModel {
     z: number;
   };
   triangleCount: number;
+  componentHierarchy?: ComponentHierarchy;
   components?: ModelComponent[];
+  detectedShells?: ModelComponent[];
+  originalAssembled?: {
+    geometry: THREE.BufferGeometry;
+    dimensionsMm: { x: number; y: number; z: number };
+  };
   slicerMetadata?: Slicer3mfMetadata;
   zipContext?: ZipArchiveContext;
 }
@@ -61,6 +76,7 @@ interface RawComponentMesh {
   id: string;
   name: string;
   positions: number[];
+  defaultSlotIndex?: number;
 }
 
 function buildComponentGeometry(
@@ -72,6 +88,7 @@ function buildComponentGeometry(
   geometry: THREE.BufferGeometry;
   volumeCm3: number;
   dimensionsMm: { x: number; y: number; z: number };
+  zRangeMm: { min: number; max: number };
 } {
   const triCount = Math.floor(rawPositions.length / 9);
   const centered = new Float32Array(triCount * 9);
@@ -152,6 +169,10 @@ function buildComponentGeometry(
       y: Math.round(cDimY * 10) / 10,
       z: Math.round(cDimZ * 10) / 10,
     },
+    zRangeMm: {
+      min: Math.max(0, Math.round(cMinZ * 10) / 10),
+      max: Math.max(0.1, Math.round(cMaxZ * 10) / 10),
+    },
   };
 }
 
@@ -159,7 +180,11 @@ function finalizeGeometry(
   positions: Float32Array,
   fileName: string,
   format: ParsedModel['format'],
-  rawComponents?: RawComponentMesh[]
+  rawComponents?: RawComponentMesh[],
+  options?: {
+    hierarchy?: ComponentHierarchy;
+    detectedOnly?: boolean;
+  }
 ): ParsedModel {
   const triCount = Math.floor(positions.length / 9);
   if (triCount === 0) {
@@ -193,7 +218,6 @@ function finalizeGeometry(
   const cy = (minY + maxY) / 2;
 
   // Convert CAD Z-up (X, Y, Z) -> Three.js Y-up (X, Z, -Y), centered on plate and resting at Y=0
-  // Compute signed volume and surface area in CAD mm coordinates
   let signedVolumeMm3 = 0;
   let surfaceAreaMm2 = 0;
 
@@ -213,13 +237,11 @@ function finalizeGeometry(
     const cyp = positions[base + 7] - cy;
     const czp = positions[base + 8] - minZ;
 
-    // Signed tetrahedron volume: a . (b x c) / 6
     const bxcX = by * czp - bz * cyp;
     const bxcY = bz * cxp - bx * czp;
     const bxcZ = bx * cyp - by * cxp;
     signedVolumeMm3 += (ax * bxcX + ay * bxcY + az * bxcZ) / 6;
 
-    // Triangle area: 0.5 * |(b - a) x (c - a)|
     const abX = bx - ax,
       abY = by - ay,
       abZ = bz - az;
@@ -231,7 +253,6 @@ function finalizeGeometry(
     const crZ = abX * acY - abY * acX;
     surfaceAreaMm2 += 0.5 * Math.sqrt(crX * crX + crY * crY + crZ * crZ);
 
-    // Map CAD (x, y, z) -> Three.js (x, z, -y) so Z-up rests flat on Y=0
     centeredPositions[base] = ax;
     centeredPositions[base + 1] = az;
     centeredPositions[base + 2] = -ay;
@@ -248,7 +269,6 @@ function finalizeGeometry(
   let volumeCm3 = Math.abs(signedVolumeMm3) / 1000;
   const surfaceAreaCm2 = surfaceAreaMm2 / 100;
 
-  // Fallback for open/non-manifold meshes with near-zero signed volume
   const bboxVolCm3 = (dimX * dimY * dimZ) / 1000;
   if (!Number.isFinite(volumeCm3) || volumeCm3 < bboxVolCm3 * 0.005) {
     volumeCm3 = Math.max(0.2, bboxVolCm3 * 0.25);
@@ -263,20 +283,31 @@ function finalizeGeometry(
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
 
-  let components: ModelComponent[] | undefined;
+  let builtComponents: ModelComponent[] | undefined;
   const nonEmptyRaw = (rawComponents || []).filter((c) => c.positions.length >= 9);
   if (nonEmptyRaw.length > 1) {
-    components = nonEmptyRaw.map((raw, idx) => {
+    builtComponents = nonEmptyRaw.map((raw, idx) => {
       const built = buildComponentGeometry(raw.positions, cx, cy, minZ);
       return {
         id: raw.id || `comp-${idx + 1}`,
-        name: raw.name || `Object ${idx + 1}`,
+        name: raw.name || `Part ${idx + 1}`,
         geometry: built.geometry,
         volumeCm3: built.volumeCm3,
         dimensionsMm: built.dimensionsMm,
+        zRangeMm: built.zRangeMm,
+        ...(raw.defaultSlotIndex !== undefined
+          ? { defaultSlotIndex: raw.defaultSlotIndex }
+          : {}),
       };
     });
   }
+
+  const detectedOnly = Boolean(options?.detectedOnly);
+  const activeComponents = detectedOnly ? undefined : builtComponents;
+  const hierarchy: ComponentHierarchy =
+    activeComponents && activeComponents.length > 1
+      ? options?.hierarchy || 'parts'
+      : 'single';
 
   return {
     fileName,
@@ -290,19 +321,20 @@ function finalizeGeometry(
       z: Math.round(dimZ * 10) / 10,
     },
     triangleCount: triCount,
-    ...(components ? { components } : {}),
+    componentHierarchy: hierarchy,
+    ...(activeComponents ? { components: activeComponents } : {}),
+    ...(builtComponents ? { detectedShells: builtComponents } : {}),
   };
 }
 
 /**
- * Fast O(N) Union-Find connected-shell splitter for multi-body STL / OBJ / 3MF meshes.
- * Uses 1-micron (0.001 mm) BigInt spatial hashing so nearby separate parts never fuse,
- * supports up to 800,000 triangles, and preserves small closed objects (e.g. 12-tri cubes)
- * alongside high-poly sculpted bodies.
+ * Detects clean disconnected shells in an STL/OBJ/3MF mesh without over-splitting CAD seams
+ * or tiny micro-fragments. Welds vertices within 0.02mm, filters out <0.5% volume noise,
+ * and caps cleanly at 12 significant shells.
  */
-function splitConnectedShells(
+function detectCleanShells(
   positions: Float32Array,
-  prefix = 'Object'
+  prefix = 'Part'
 ): RawComponentMesh[] {
   const triCount = Math.floor(positions.length / 9);
   if (triCount < 2 || triCount > 800000) return [];
@@ -323,11 +355,11 @@ function splitConnectedShells(
     if (ra !== rb) parent[rb] = ra;
   };
 
-  // 1-micron quantization packed into 63-bit BigInt (supports coordinates within +/-2000 mm)
-  const OFFSET = 2097152;
+  // 0.02mm weld quantization (prevents CAD export face cracks from exploding into dozens of shards)
+  const OFFSET = 1048576;
   const clampQ = (v: number) => {
-    const q = Math.round(v * 1000) + OFFSET;
-    return q < 0 ? 0 : q > 4194303 ? 4194303 : q;
+    const q = Math.round(v * 50) + OFFSET;
+    return q < 0 ? 0 : q > 2097151 ? 2097151 : q;
   };
 
   const vertToTri = new Map<bigint, number>();
@@ -348,36 +380,105 @@ function splitConnectedShells(
     }
   }
 
-  const buckets = new Map<number, number[]>();
+  interface ShellBucket {
+    tris: number[];
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    minZ: number;
+    maxZ: number;
+    bboxVol: number;
+  }
+
+  const buckets = new Map<number, ShellBucket>();
   for (let t = 0; t < triCount; t++) {
     const root = find(t);
-    let arr = buckets.get(root);
-    if (!arr) {
-      arr = [];
-      buckets.set(root, arr);
+    let b = buckets.get(root);
+    if (!b) {
+      b = {
+        tris: [],
+        minX: Infinity,
+        maxX: -Infinity,
+        minY: Infinity,
+        maxY: -Infinity,
+        minZ: Infinity,
+        maxZ: -Infinity,
+        bboxVol: 0,
+      };
+      buckets.set(root, b);
     }
-    arr.push(t);
+    b.tris.push(t);
+    const base = t * 9;
+    for (let v = 0; v < 3; v++) {
+      const x = positions[base + v * 3];
+      const y = positions[base + v * 3 + 1];
+      const z = positions[base + v * 3 + 2];
+      if (x < b.minX) b.minX = x;
+      if (x > b.maxX) b.maxX = x;
+      if (y < b.minY) b.minY = y;
+      if (y > b.maxY) b.maxY = y;
+      if (z < b.minZ) b.minZ = z;
+      if (z > b.maxZ) b.maxZ = z;
+    }
   }
 
   if (buckets.size <= 1) return [];
 
-  // Keep every valid closed shell (>= 4 triangles), up to 32 objects; fold tiny dust (<4 tris) into largest
-  const sorted = Array.from(buckets.values()).sort((a, b) => b.length - a.length);
-  const major: number[][] = [];
-  for (const tris of sorted) {
-    if (major.length === 0 || (tris.length >= 4 && major.length < 32)) {
-      major.push([...tris]);
+  let totalBboxVol = 0;
+  const shells = Array.from(buckets.values()).map((b) => {
+    const vol =
+      Math.max(0.1, b.maxX - b.minX) *
+      Math.max(0.1, b.maxY - b.minY) *
+      Math.max(0.1, b.maxZ - b.minZ);
+    b.bboxVol = vol;
+    totalBboxVol += vol;
+    return b;
+  });
+
+  // Sort by physical volume descending (not triangle count, so a 12-tri box isn't behind a 5000-tri rivet)
+  shells.sort((a, b) => b.bboxVol - a.bboxVol);
+
+  // Keep only physically meaningful shells (>= 0.6% of total volume and >= 12 tris), max 12 shells;
+  // fold tiny micro-fragments into the overlapping/nearest major shell instead of spamming 30 items.
+  const minVol = totalBboxVol * 0.006;
+  const kept: ShellBucket[] = [];
+  for (const s of shells) {
+    if (
+      kept.length === 0 ||
+      (s.tris.length >= 12 && s.bboxVol >= minVol && kept.length < 12)
+    ) {
+      kept.push({ ...s, tris: [...s.tris] });
     } else {
-      major[0].push(...tris);
+      // Fold small fragment into closest major shell by center distance
+      const scx = (s.minX + s.maxX) / 2;
+      const scy = (s.minY + s.maxY) / 2;
+      const scz = (s.minZ + s.maxZ) / 2;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < kept.length; i++) {
+        const k = kept[i];
+        const d =
+          Math.hypot(
+            (k.minX + k.maxX) / 2 - scx,
+            (k.minY + k.maxY) / 2 - scy,
+            (k.minZ + k.maxZ) / 2 - scz
+          );
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      kept[bestIdx].tris.push(...s.tris);
     }
   }
 
-  if (major.length <= 1) return [];
+  if (kept.length <= 1) return [];
 
-  return major.map((tris, idx) => {
-    const coords: number[] = new Array(tris.length * 9);
-    for (let i = 0; i < tris.length; i++) {
-      const src = tris[i] * 9;
+  return kept.map((s, idx) => {
+    const coords: number[] = new Array(s.tris.length * 9);
+    for (let i = 0; i < s.tris.length; i++) {
+      const src = s.tris[i] * 9;
       const dst = i * 9;
       for (let k = 0; k < 9; k++) {
         coords[dst + k] = positions[src + k];
@@ -424,7 +525,6 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
         positions[base + v * 3 + 2] = view.getFloat32(offset + 8, true);
         offset += 12;
       }
-      // Read 2-byte attribute count (some CAD/Magics/VisCAM STLs encode per-part colors here)
       const attr = view.getUint16(offset, true);
       offset += 2;
       if (attr !== 0) {
@@ -437,16 +537,16 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
       }
     }
 
-    let components = splitConnectedShells(positions, 'Object');
+    let shells = detectCleanShells(positions, 'Part');
 
-    // Fallback: if single connected mesh has VisCAM/Magics color-coded triangle attributes, split by color group
-    if (components.length <= 1 && attrGroups.size >= 2 && attrGroups.size <= 16) {
+    // Fallback: VisCAM/Magics color-coded binary STL attributes
+    if (shells.length <= 1 && attrGroups.size >= 2 && attrGroups.size <= 12) {
       const validGroups = Array.from(attrGroups.entries())
-        .filter(([, tris]) => tris.length >= 4)
+        .filter(([, tris]) => tris.length >= 12)
         .sort((a, b) => b[1].length - a[1].length);
       if (validGroups.length >= 2) {
         const assigned = new Uint8Array(faceCount);
-        components = validGroups.map(([, tris], idx) => {
+        shells = validGroups.map(([, tris], idx) => {
           const coords: number[] = new Array(tris.length * 9);
           for (let k = 0; k < tris.length; k++) {
             const triIdx = tris[k];
@@ -457,11 +557,10 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
           }
           return {
             id: `stl-color-${idx + 1}`,
-            name: `Object ${idx + 1}`,
+            name: `Part ${idx + 1}`,
             positions: coords,
           };
         });
-        // Include any uncolored triangles (attr === 0) as an additional object if significant
         const restCoords: number[] = [];
         for (let t = 0; t < faceCount; t++) {
           if (!assigned[t]) {
@@ -469,20 +568,24 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
             for (let m = 0; m < 9; m++) restCoords.push(positions[src + m]);
           }
         }
-        if (restCoords.length >= 36) {
-          components.push({
-            id: `stl-color-${components.length + 1}`,
-            name: `Object ${components.length + 1}`,
+        if (restCoords.length >= 108) {
+          shells.push({
+            id: `stl-color-${shells.length + 1}`,
+            name: `Part ${shells.length + 1}`,
             positions: restCoords,
           });
         }
       }
     }
 
-    return finalizeGeometry(positions, fileName, 'STL', components);
+    // Just like Bambu Studio, an imported .STL always starts as 1 Single Object,
+    // with detectedShells ready for explicit "Split to Parts" or "Split to Objects".
+    return finalizeGeometry(positions, fileName, 'STL', shells, {
+      detectedOnly: true,
+    });
   }
 
-  // ASCII STL fallback (also supports multi-solid ASCII STL blocks)
+  // ASCII STL fallback (supports multi-solid ASCII STL blocks)
   const text = new TextDecoder('utf-8').decode(buffer);
   const vertexRegex =
     /vertex\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g;
@@ -509,7 +612,7 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
       blockIdx++;
       solidBlocks.push({
         id: `stl-solid-${blockIdx}`,
-        name: rawLabel || `Object ${blockIdx}`,
+        name: rawLabel || `Part ${blockIdx}`,
         positions: blockCoords,
       });
     }
@@ -528,11 +631,13 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
   }
 
   const posArr = new Float32Array(coords);
-  const rawComponents =
+  const shells =
     solidBlocks.length > 1
       ? solidBlocks
-      : splitConnectedShells(posArr, 'Object');
-  return finalizeGeometry(posArr, fileName, 'STL', rawComponents);
+      : detectCleanShells(posArr, 'Part');
+  return finalizeGeometry(posArr, fileName, 'STL', shells, {
+    detectedOnly: true,
+  });
 }
 
 function parseObjText(text: string, fileName: string): ParsedModel {
@@ -604,7 +709,7 @@ function parseObjText(text: string, fileName: string): ParsedModel {
   }
 
   const posArr = new Float32Array(positions);
-  let rawComponents: RawComponentMesh[] = Array.from(groups.entries())
+  const nativeGroups: RawComponentMesh[] = Array.from(groups.entries())
     .filter(([, coords]) => coords.length >= 9)
     .map(([name, coords], idx) => ({
       id: `obj-${idx + 1}`,
@@ -612,11 +717,16 @@ function parseObjText(text: string, fileName: string): ParsedModel {
       positions: coords,
     }));
 
-  if (rawComponents.length <= 1) {
-    rawComponents = splitConnectedShells(posArr, 'Object');
+  if (nativeGroups.length > 1) {
+    return finalizeGeometry(posArr, fileName, 'OBJ', nativeGroups, {
+      hierarchy: 'parts',
+    });
   }
 
-  return finalizeGeometry(posArr, fileName, 'OBJ', rawComponents);
+  const shells = detectCleanShells(posArr, 'Part');
+  return finalizeGeometry(posArr, fileName, 'OBJ', shells, {
+    detectedOnly: true,
+  });
 }
 
 function parse3mfTransform(attr: string | null): THREE.Matrix4 {
@@ -629,7 +739,6 @@ function parse3mfTransform(attr: string | null): THREE.Matrix4 {
   if (nums.length !== 12 || nums.some((n) => Number.isNaN(n))) return mat;
 
   // 3MF 3x4 affine row-major matrix: m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32
-  // v' = [x y z 1] * M
   const [m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32] = nums;
   mat.set(
     m00,
@@ -668,15 +777,21 @@ function get3mfPathAttr(el: Element): string | null {
   return null;
 }
 
-async function extractBambuModelPartNames(
+interface BambuModelSettings {
+  names: Map<string, string>;
+  extruders: Map<string, number>;
+}
+
+async function extractBambuModelSettings(
   zip: JSZip,
   domParser: DOMParser
-): Promise<Map<string, string>> {
+): Promise<BambuModelSettings> {
   const names = new Map<string, string>();
+  const extruders = new Map<string, number>();
   const settingsPath = Object.keys(zip.files).find((f) =>
     f.toLowerCase().endsWith('metadata/model_settings.config')
   );
-  if (!settingsPath) return names;
+  if (!settingsPath) return { names, extruders };
   try {
     const xmlText = await zip.files[settingsPath].async('text');
     const doc = domParser.parseFromString(xmlText, 'application/xml');
@@ -687,12 +802,16 @@ async function extractBambuModelPartNames(
       if (objId) {
         for (let c = 0; c < objEl.children.length; c++) {
           const child = objEl.children[c];
-          if (
-            child.tagName.toLowerCase() === 'metadata' &&
-            child.getAttribute('key') === 'name'
-          ) {
-            const val = child.getAttribute('value')?.trim();
-            if (val) names.set(`obj:${objId}`, val);
+          if (child.tagName.toLowerCase() !== 'metadata') continue;
+          const key = child.getAttribute('key');
+          const val = child.getAttribute('value')?.trim();
+          if (!val) continue;
+          if (key === 'name') names.set(`obj:${objId}`, val);
+          else if (key === 'extruder') {
+            const extNum = parseInt(val, 10);
+            if (Number.isFinite(extNum) && extNum >= 1) {
+              extruders.set(`obj:${objId}`, extNum - 1);
+            }
           }
         }
       }
@@ -703,11 +822,17 @@ async function extractBambuModelPartNames(
         if (!partId) continue;
         const metaEls = partEl.getElementsByTagName('metadata');
         for (let m = 0; m < metaEls.length; m++) {
-          if (metaEls[m].getAttribute('key') === 'name') {
-            const val = metaEls[m].getAttribute('value')?.trim();
-            if (val) {
-              names.set(`part:${partId}`, val);
-              if (objId) names.set(`obj:${objId}:part:${partId}`, val);
+          const key = metaEls[m].getAttribute('key');
+          const val = metaEls[m].getAttribute('value')?.trim();
+          if (!val) continue;
+          if (key === 'name') {
+            names.set(`part:${partId}`, val);
+            if (objId) names.set(`obj:${objId}:part:${partId}`, val);
+          } else if (key === 'extruder') {
+            const extNum = parseInt(val, 10);
+            if (Number.isFinite(extNum) && extNum >= 1) {
+              extruders.set(`part:${partId}`, extNum - 1);
+              if (objId) extruders.set(`obj:${objId}:part:${partId}`, extNum - 1);
             }
           }
         }
@@ -716,7 +841,7 @@ async function extractBambuModelPartNames(
   } catch {
     // ignore malformed config
   }
-  return names;
+  return { names, extruders };
 }
 
 async function parse3mfBuffer(
@@ -732,7 +857,8 @@ async function parse3mfBuffer(
   }
 
   const domParser = new DOMParser();
-  const bambuPartNames = await extractBambuModelPartNames(zip, domParser);
+  const { names: bambuPartNames, extruders: bambuExtruders } =
+    await extractBambuModelSettings(zip, domParser);
   const unitScaleMap: Record<string, number> = {
     micron: 0.001,
     millimeter: 1,
@@ -867,13 +993,13 @@ async function parse3mfBuffer(
     fallbackUnitScale: number,
     parentObjId?: string,
     parentLabel?: string,
+    parentSlot?: number,
     depth = 0
   ) => {
     if (depth > 8) return;
     let resolvedFileKey = fileKey;
     let obj = objectsByFile.get(fileKey)?.get(objId);
     if (!obj) {
-      // Fallback search across sub-model files when path omitted
       for (const [fKey, map] of objectsByFile.entries()) {
         if (map.has(objId)) {
           obj = map.get(objId);
@@ -898,6 +1024,12 @@ async function parse3mfBuffer(
       parentLabel ||
       (fileBaseName && fileBaseName !== '3dmodel' ? fileBaseName : undefined);
 
+    const resolvedSlot =
+      (parentObjId ? bambuExtruders.get(`obj:${parentObjId}:part:${objId}`) : undefined) ??
+      bambuExtruders.get(`part:${objId}`) ??
+      bambuExtruders.get(`obj:${objId}`) ??
+      parentSlot;
+
     if (obj.triangles.length > 0 && obj.vertices.length > 0) {
       const partPositions: number[] = [];
       for (let i = 0; i < obj.triangles.length; i += 3) {
@@ -920,8 +1052,9 @@ async function parse3mfBuffer(
         const idx = rawComponents.length + 1;
         rawComponents.push({
           id: `3mf-${idx}`,
-          name: resolvedName || `Object ${idx}`,
+          name: resolvedName || `Part ${idx}`,
           positions: partPositions,
+          ...(resolvedSlot !== undefined ? { defaultSlotIndex: resolvedSlot } : {}),
         });
       }
     }
@@ -936,6 +1069,7 @@ async function parse3mfBuffer(
         unitScale,
         objId,
         resolvedName,
+        resolvedSlot,
         depth + 1
       );
     }
@@ -947,7 +1081,6 @@ async function parse3mfBuffer(
     }
   }
 
-  // Fallback if build items referenced external meshes not matched by ID
   if (allPositions.length === 0) {
     const identity = new THREE.Matrix4();
     for (const [fileKey, objMap] of objectsByFile.entries()) {
@@ -959,153 +1092,174 @@ async function parse3mfBuffer(
     }
   }
 
-function normalizeHexColor(raw: string | null | undefined): string {
-  if (!raw) return '#888888';
-  const cleaned = raw.trim().replace(/^#/, '');
-  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) return `#${cleaned.toUpperCase()}`;
-  if (/^[0-9a-fA-F]{8}$/.test(cleaned)) {
-    return `#${cleaned.slice(0, 6).toUpperCase()}`;
+  function normalizeHexColor(raw: string | null | undefined): string {
+    if (!raw) return '#888888';
+    const cleaned = raw.trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(cleaned)) return `#${cleaned.toUpperCase()}`;
+    if (/^[0-9a-fA-F]{8}$/.test(cleaned)) {
+      return `#${cleaned.slice(0, 6).toUpperCase()}`;
+    }
+    return '#888888';
   }
-  return '#888888';
-}
 
-async function extractBambu3mfMetadata(
-  zip: JSZip,
-  domParser: DOMParser
-): Promise<Slicer3mfMetadata | undefined> {
-  const fileNames = Object.keys(zip.files);
+  async function extractBambu3mfMetadata(
+    zipFile: JSZip,
+    parser: DOMParser
+  ): Promise<Slicer3mfMetadata | undefined> {
+    const fileNames = Object.keys(zipFile.files);
 
-  // 1. Primary source: Metadata/slice_info.config (Bambu Studio / OrcaSlicer / MakerWorld)
-  const sliceInfoPath = fileNames.find((f) =>
-    f.toLowerCase().endsWith('metadata/slice_info.config')
-  );
-  if (sliceInfoPath) {
-    try {
-      const xmlText = await zip.files[sliceInfoPath].async('text');
-      const doc = domParser.parseFromString(xmlText, 'application/xml');
-      const plateEls = doc.getElementsByTagName('plate');
+    const sliceInfoPath = fileNames.find((f) =>
+      f.toLowerCase().endsWith('metadata/slice_info.config')
+    );
+    if (sliceInfoPath) {
+      try {
+        const xmlText = await zipFile.files[sliceInfoPath].async('text');
+        const doc = parser.parseFromString(xmlText, 'application/xml');
+        const plateEls = doc.getElementsByTagName('plate');
 
-      let totalWeight = 0;
-      let totalSeconds = 0;
-      let plateCount = 0;
-      const filamentAccum = new Map<string, Slicer3mfFilament>();
+        let totalWeight = 0;
+        let totalSeconds = 0;
+        let plateCount = 0;
+        const filamentAccum = new Map<string, Slicer3mfFilament>();
 
-      for (let i = 0; i < plateEls.length; i++) {
-        const plate = plateEls[i];
-        let plateWeight = 0;
-        let platePrediction = 0;
+        for (let i = 0; i < plateEls.length; i++) {
+          const plate = plateEls[i];
+          let plateWeight = 0;
+          let platePrediction = 0;
 
-        const metaEls = plate.getElementsByTagName('metadata');
-        for (let m = 0; m < metaEls.length; m++) {
-          const key = (metaEls[m].getAttribute('key') || '').toLowerCase();
-          const val = parseFloat(metaEls[m].getAttribute('value') || '0');
-          if (!Number.isFinite(val)) continue;
-          if (key === 'weight') plateWeight = val;
-          else if (key === 'prediction') platePrediction = val;
-        }
+          const metaEls = plate.getElementsByTagName('metadata');
+          for (let m = 0; m < metaEls.length; m++) {
+            const key = (metaEls[m].getAttribute('key') || '').toLowerCase();
+            const val = parseFloat(metaEls[m].getAttribute('value') || '0');
+            if (!Number.isFinite(val)) continue;
+            if (key === 'weight') plateWeight = val;
+            else if (key === 'prediction') platePrediction = val;
+          }
 
-        const filEls = plate.getElementsByTagName('filament');
-        let filamentWeightSum = 0;
-        for (let f = 0; f < filEls.length; f++) {
-          const el = filEls[f];
-          const usedG = parseFloat(el.getAttribute('used_g') || '0');
-          if (!Number.isFinite(usedG) || usedG <= 0) continue;
-          filamentWeightSum += usedG;
+          const filEls = plate.getElementsByTagName('filament');
+          let filamentWeightSum = 0;
+          for (let f = 0; f < filEls.length; f++) {
+            const el = filEls[f];
+            const usedG = parseFloat(el.getAttribute('used_g') || '0');
+            if (!Number.isFinite(usedG) || usedG <= 0) continue;
+            filamentWeightSum += usedG;
 
-          const slotId = el.getAttribute('id') || String(f + 1);
-          const type = (el.getAttribute('type') || 'PLA').toUpperCase();
-          const colorHex = normalizeHexColor(el.getAttribute('color'));
-          const key = `${slotId}:${type}:${colorHex}`;
-          const prev = filamentAccum.get(key);
-          if (prev) {
-            prev.usedGrams = Math.round((prev.usedGrams + usedG) * 10) / 10;
-          } else {
-            filamentAccum.set(key, {
-              slotId,
-              type,
-              colorHex,
-              usedGrams: Math.round(usedG * 10) / 10,
-            });
+            const slotId = el.getAttribute('id') || String(f + 1);
+            const type = (el.getAttribute('type') || 'PLA').toUpperCase();
+            const colorHex = normalizeHexColor(el.getAttribute('color'));
+            const key = `${slotId}:${type}:${colorHex}`;
+            const prev = filamentAccum.get(key);
+            if (prev) {
+              prev.usedGrams = Math.round((prev.usedGrams + usedG) * 10) / 10;
+            } else {
+              filamentAccum.set(key, {
+                slotId,
+                type,
+                colorHex,
+                usedGrams: Math.round(usedG * 10) / 10,
+              });
+            }
+          }
+
+          const effectivePlateWeight = plateWeight > 0 ? plateWeight : filamentWeightSum;
+          if (effectivePlateWeight > 0 || platePrediction > 0) {
+            plateCount++;
+            totalWeight += effectivePlateWeight;
+            totalSeconds += platePrediction;
           }
         }
 
-        const effectivePlateWeight = plateWeight > 0 ? plateWeight : filamentWeightSum;
-        if (effectivePlateWeight > 0 || platePrediction > 0) {
-          plateCount++;
-          totalWeight += effectivePlateWeight;
-          totalSeconds += platePrediction;
+        if (totalWeight > 0 || totalSeconds > 0) {
+          return {
+            source: 'bambu-3mf',
+            totalWeightGrams: Math.round(totalWeight * 10) / 10,
+            totalPrintSeconds: Math.round(totalSeconds),
+            plateCount: Math.max(1, plateCount),
+            filaments: Array.from(filamentAccum.values()).sort(
+              (a, b) => b.usedGrams - a.usedGrams
+            ),
+          };
+        }
+      } catch {
+        // fall through to plate_*.json check
+      }
+    }
+
+    const plateJsonPaths = fileNames.filter((f) =>
+      /metadata\/plate_\d+\.json$/i.test(f)
+    );
+    if (plateJsonPaths.length > 0) {
+      let totalWeight = 0;
+      let totalSeconds = 0;
+      let plateCount = 0;
+      for (const p of plateJsonPaths) {
+        try {
+          const parsed = JSON.parse(await zipFile.files[p].async('text')) as {
+            weight?: number;
+            prediction?: number;
+          };
+          const w = Number(parsed.weight || 0);
+          const s = Number(parsed.prediction || 0);
+          if (w > 0 || s > 0) {
+            plateCount++;
+            totalWeight += w;
+            totalSeconds += s;
+          }
+        } catch {
+          // ignore invalid plate json
         }
       }
-
       if (totalWeight > 0 || totalSeconds > 0) {
         return {
           source: 'bambu-3mf',
           totalWeightGrams: Math.round(totalWeight * 10) / 10,
           totalPrintSeconds: Math.round(totalSeconds),
           plateCount: Math.max(1, plateCount),
-          filaments: Array.from(filamentAccum.values()).sort(
-            (a, b) => b.usedGrams - a.usedGrams
-          ),
+          filaments: [],
         };
       }
-    } catch {
-      // fall through to plate_*.json check
     }
-  }
 
-  // 2. Fallback: Metadata/plate_*.json
-  const plateJsonPaths = fileNames.filter((f) =>
-    /metadata\/plate_\d+\.json$/i.test(f)
-  );
-  if (plateJsonPaths.length > 0) {
-    let totalWeight = 0;
-    let totalSeconds = 0;
-    let plateCount = 0;
-    for (const p of plateJsonPaths) {
-      try {
-        const parsed = JSON.parse(await zip.files[p].async('text')) as {
-          weight?: number;
-          prediction?: number;
-        };
-        const w = Number(parsed.weight || 0);
-        const s = Number(parsed.prediction || 0);
-        if (w > 0 || s > 0) {
-          plateCount++;
-          totalWeight += w;
-          totalSeconds += s;
-        }
-      } catch {
-        // ignore invalid plate json
-      }
-    }
-    if (totalWeight > 0 || totalSeconds > 0) {
-      return {
-        source: 'bambu-3mf',
-        totalWeightGrams: Math.round(totalWeight * 10) / 10,
-        totalPrintSeconds: Math.round(totalSeconds),
-        plateCount: Math.max(1, plateCount),
-        filaments: [],
-      };
-    }
+    return undefined;
   }
-
-  return undefined;
-}
 
   const posArr = new Float32Array(allPositions);
-  const finalRawComponents =
-    rawComponents.length > 1
-      ? rawComponents
-      : splitConnectedShells(posArr, 'Object');
+  const hasNativeMulti = rawComponents.length > 1;
+  // In 3MF: multiple <build><item> entries = separate Objects on plate;
+  // 1 <build><item> with multiple child <component>s = Parts inside 1 Object!
+  const nativeHierarchy: ComponentHierarchy =
+    buildItems.length > 1 && buildItems.length === rawComponents.length
+      ? 'objects'
+      : 'parts';
 
-  const parsedModel = finalizeGeometry(
-    posArr,
-    fileName,
-    '3MF',
-    finalRawComponents
-  );
+  const parsedModel = hasNativeMulti
+    ? finalizeGeometry(posArr, fileName, '3MF', rawComponents, {
+        hierarchy: nativeHierarchy,
+      })
+    : finalizeGeometry(
+        posArr,
+        fileName,
+        '3MF',
+        detectCleanShells(posArr, 'Part'),
+        { detectedOnly: true }
+      );
   const slicerMetadata = await extractBambu3mfMetadata(zip, domParser);
   if (slicerMetadata) {
+    const settingsPath = Object.keys(zip.files).find((f) =>
+      f.toLowerCase().endsWith('metadata/project_settings.config')
+    );
+    if (settingsPath) {
+      try {
+        const settings = JSON.parse(await zip.files[settingsPath].async('text')) as {
+          print_sequence?: string;
+        };
+        const seq = String(settings.print_sequence || '').toLowerCase();
+        if (seq.includes('object')) slicerMetadata.printSequence = 'by_object';
+        else if (seq.includes('layer')) slicerMetadata.printSequence = 'by_layer';
+      } catch {
+        // ignore malformed settings
+      }
+    }
     parsedModel.slicerMetadata = slicerMetadata;
   }
   return parsedModel;
@@ -1207,7 +1361,11 @@ function combineModelsOnPlate(
     }
 
     const cleanName = p.model.fileName.replace(/\.(stl|3mf|obj)$/i, '');
-    if (p.model.components && p.model.components.length > 1) {
+    if (
+      p.model.componentHierarchy === 'objects' &&
+      p.model.components &&
+      p.model.components.length > 1
+    ) {
       for (const sub of p.model.components) {
         compCounter++;
         components.push({
@@ -1215,6 +1373,8 @@ function combineModelsOnPlate(
           name: sub.name,
           geometry: shiftGeometryXZ(sub.geometry, dx, dz),
           volumeCm3: sub.volumeCm3,
+          dimensionsMm: sub.dimensionsMm,
+          zRangeMm: sub.zRangeMm || { min: 0, max: sub.dimensionsMm?.z ?? p.model.dimensionsMm.z },
         });
       }
     } else {
@@ -1224,6 +1384,8 @@ function combineModelsOnPlate(
         name: cleanName || `Object ${compCounter}`,
         geometry: shiftGeometryXZ(p.model.geometry, dx, dz),
         volumeCm3: p.model.volumeCm3,
+        dimensionsMm: p.model.dimensionsMm,
+        zRangeMm: { min: 0, max: p.model.dimensionsMm.z },
       });
     }
   }
@@ -1246,8 +1408,307 @@ function combineModelsOnPlate(
       z: Math.round(maxZHeight * 10) / 10,
     },
     triangleCount: totalTriangles,
+    componentHierarchy: components.length > 1 ? 'objects' : 'single',
     ...(components.length > 1 ? { components } : {}),
   };
+}
+
+/**
+ * Bambu Studio "Split to Parts" (拆分為零件):
+ * Keeps all shells in their original assembled 3D position under ONE Object so different
+ * filaments can be assigned per part. Because all parts belong to ONE object, it MUST
+ * print By Layer (逐層列印) with AMS swaps + Prime Tower — never By Object.
+ */
+export function splitModelToParts(model: ParsedModel): ParsedModel {
+  const source = model.detectedShells || model.components;
+  if (!source || source.length <= 1) return model;
+  const restoredGeom = model.originalAssembled?.geometry || model.geometry;
+  const restoredDims = model.originalAssembled?.dimensionsMm || model.dimensionsMm;
+  return {
+    ...model,
+    geometry: restoredGeom,
+    dimensionsMm: restoredDims,
+    componentHierarchy: 'parts',
+    components: source,
+    detectedShells: source,
+  };
+}
+
+/**
+ * Bambu Studio "Split to Objects" (拆分為物件):
+ * Separates shells into independent Objects, drops each object flat onto the build plate (Z=0),
+ * and spaces them apart on the bed so they can be printed By Object (逐件列印) or Multi-Plate (分盤列印).
+ */
+export function splitModelToObjects(model: ParsedModel): ParsedModel {
+  const source = model.detectedShells || model.components;
+  if (!source || source.length <= 1) return model;
+  const originalAssembled = model.originalAssembled || {
+    geometry: model.geometry,
+    dimensionsMm: model.dimensionsMm,
+  };
+
+  // Drop each shell flat to Y=0 (bed Z=0) and center locally, then arrange spaced apart on plate
+  const gapMm = 14; // Spaced apart so separated objects are clearly distinct on bed
+  const maxRowWidthMm = 230;
+
+  interface DroppedShell {
+    comp: ModelComponent;
+    centeredGeom: THREE.BufferGeometry;
+    w: number;
+    d: number;
+    h: number;
+    offsetX: number;
+    offsetZ: number;
+  }
+
+  const placed: DroppedShell[] = [];
+  let cursorX = 0;
+  let cursorZ = 0;
+  let rowDepth = 0;
+  let totalWidth = 0;
+
+  for (const comp of source) {
+    const posAttr = comp.geometry.getAttribute('position');
+    let minX = Infinity,
+      minY = Infinity,
+      minZ = Infinity;
+    let maxX = -Infinity,
+      maxY = -Infinity,
+      maxZ = -Infinity;
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const y = posAttr.getY(i);
+      const z = posAttr.getZ(i);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const w = Math.max(0.1, maxX - minX);
+    const h = Math.max(0.1, maxY - minY);
+    const d = Math.max(0.1, maxZ - minZ);
+    const lcx = (minX + maxX) / 2;
+    const lcz = (minZ + maxZ) / 2;
+
+    const dropped = new Float32Array(posAttr.count * 3);
+    for (let i = 0; i < posAttr.count; i++) {
+      dropped[i * 3] = posAttr.getX(i) - lcx;
+      dropped[i * 3 + 1] = posAttr.getY(i) - minY; // Drop flat to build plate Y=0!
+      dropped[i * 3 + 2] = posAttr.getZ(i) - lcz;
+    }
+    const centeredGeom = new THREE.BufferGeometry();
+    centeredGeom.setAttribute('position', new THREE.BufferAttribute(dropped, 3));
+    centeredGeom.computeVertexNormals();
+    centeredGeom.computeBoundingBox();
+    centeredGeom.computeBoundingSphere();
+
+    if (cursorX > 0 && cursorX + w > maxRowWidthMm) {
+      cursorX = 0;
+      cursorZ += rowDepth + gapMm;
+      rowDepth = 0;
+    }
+    placed.push({
+      comp,
+      centeredGeom,
+      w,
+      d,
+      h,
+      offsetX: cursorX + w / 2,
+      offsetZ: cursorZ + d / 2,
+    });
+    cursorX += w + gapMm;
+    rowDepth = Math.max(rowDepth, d);
+    totalWidth = Math.max(totalWidth, cursorX - gapMm);
+  }
+
+  const totalDepth = cursorZ + rowDepth;
+  const shiftX = totalWidth / 2;
+  const shiftZ = totalDepth / 2;
+
+  let totalFloats = 0;
+  let maxZHeight = 0;
+  for (const p of placed) {
+    totalFloats += p.centeredGeom.getAttribute('position').count * 3;
+    maxZHeight = Math.max(maxZHeight, p.h);
+  }
+
+  const mergedPositions = new Float32Array(totalFloats);
+  const nextComponents: ModelComponent[] = [];
+  let writeIdx = 0;
+
+  placed.forEach((p, idx) => {
+    const dx = p.offsetX - shiftX;
+    const dz = p.offsetZ - shiftZ;
+    const posAttr = p.centeredGeom.getAttribute('position');
+    for (let i = 0; i < posAttr.count; i++) {
+      mergedPositions[writeIdx++] = posAttr.getX(i) + dx;
+      mergedPositions[writeIdx++] = posAttr.getY(i);
+      mergedPositions[writeIdx++] = posAttr.getZ(i) + dz;
+    }
+    nextComponents.push({
+      ...p.comp,
+      id: `obj-${idx + 1}`,
+      name: p.comp.name.replace(/^Part\b/, 'Object'),
+      geometry: shiftGeometryXZ(p.centeredGeom, dx, dz),
+      dimensionsMm: {
+        x: Math.round(p.w * 10) / 10,
+        y: Math.round(p.d * 10) / 10,
+        z: Math.round(p.h * 10) / 10,
+      },
+      zRangeMm: { min: 0, max: Math.round(p.h * 10) / 10 },
+    });
+  });
+
+  const mergedGeom = new THREE.BufferGeometry();
+  mergedGeom.setAttribute('position', new THREE.BufferAttribute(mergedPositions, 3));
+  mergedGeom.computeVertexNormals();
+  mergedGeom.computeBoundingBox();
+  mergedGeom.computeBoundingSphere();
+
+  return {
+    ...model,
+    geometry: mergedGeom,
+    dimensionsMm: {
+      x: Math.round(totalWidth * 10) / 10,
+      y: Math.round(totalDepth * 10) / 10,
+      z: Math.round(maxZHeight * 10) / 10,
+    },
+    componentHierarchy: 'objects',
+    components: nextComponents,
+    detectedShells: source,
+    originalAssembled,
+  };
+}
+
+/**
+ * Restores a split model back to 1 Single Object (with detectedShells preserved).
+ */
+export function mergeModelToSingle(model: ParsedModel): ParsedModel {
+  const restoredGeom = model.originalAssembled?.geometry || model.geometry;
+  const restoredDims = model.originalAssembled?.dimensionsMm || model.dimensionsMm;
+  return {
+    ...model,
+    geometry: restoredGeom,
+    dimensionsMm: restoredDims,
+    componentHierarchy: 'single',
+    components: undefined,
+  };
+}
+
+export interface PartSwapTransition {
+  fromFilamentId: string;
+  toFilamentId: string;
+  count: number;
+}
+
+/**
+ * Simulates Bambu Studio's layer-by-layer AMS filament swap count across Parts inside ONE Object,
+ * based on each Part's Z height range [minZ..maxZ] and optimal filament ordering per layer.
+ */
+export function estimatePartLayerSwaps(
+  components: ModelComponent[],
+  filamentIdByCompId: Record<string, string>,
+  scalePercent: number,
+  layerHeightMm: number,
+  options: { groundAll?: boolean } = {}
+): {
+  totalSwaps: number;
+  overlappingLayers: number;
+  totalLayers: number;
+  transitions: PartSwapTransition[];
+} {
+  const scale = Math.max(0.1, scalePercent / 100);
+  const lh = Math.max(0.08, layerHeightMm || 0.2);
+
+  let maxZ = 0;
+  const ranges = components.map((c) => {
+    const height = c.dimensionsMm?.z ?? 10;
+    const zMin = options.groundAll ? 0 : (c.zRangeMm?.min ?? 0) * scale;
+    const zMax = options.groundAll
+      ? height * scale
+      : (c.zRangeMm?.max ?? height) * scale;
+    if (zMax > maxZ) maxZ = zMax;
+    return {
+      filId: filamentIdByCompId[c.id] || '',
+      zMin,
+      zMax,
+    };
+  });
+
+  // Stable AMS order (first appearance) so each layer prints colors in a consistent sequence
+  const order: string[] = [];
+  for (const r of ranges) {
+    if (r.filId && !order.includes(r.filId)) order.push(r.filId);
+  }
+
+  const totalLayers = Math.max(1, Math.ceil(maxZ / lh));
+  let totalSwaps = 0;
+  let overlappingLayers = 0;
+  let currentFilament: string | null = null;
+  const pairCounts = new Map<string, number>();
+
+  const recordSwap = (from: string, to: string) => {
+    totalSwaps++;
+    const key = `${from}\u0000${to}`;
+    pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+  };
+
+  for (let layer = 0; layer < totalLayers; layer++) {
+    const zMid = (layer + 0.5) * lh;
+    const activeSet = new Set<string>();
+    for (const r of ranges) {
+      if (r.filId && zMid >= r.zMin && zMid <= r.zMax) activeSet.add(r.filId);
+    }
+    if (activeSet.size === 0) continue;
+    if (activeSet.size >= 2) overlappingLayers++;
+
+    // Bambu keeps the currently loaded filament first on a new layer to save one swap
+    const sequence = order.filter((id) => activeSet.has(id));
+    if (currentFilament && activeSet.has(currentFilament)) {
+      sequence.splice(sequence.indexOf(currentFilament), 1);
+      sequence.unshift(currentFilament);
+    }
+
+    for (const fil of sequence) {
+      if (currentFilament === null) {
+        currentFilament = fil;
+        continue;
+      }
+      if (fil !== currentFilament) {
+        recordSwap(currentFilament, fil);
+        currentFilament = fil;
+      }
+    }
+  }
+
+  const transitions: PartSwapTransition[] = [];
+  for (const [key, count] of pairCounts.entries()) {
+    const [fromFilamentId, toFilamentId] = key.split('\u0000');
+    transitions.push({ fromFilamentId, toFilamentId, count });
+  }
+
+  return { totalSwaps, overlappingLayers, totalLayers, transitions };
+}
+
+/** Rough bed-packing check: how many A1 plates are needed for these object footprints. */
+export function estimatePlatesNeeded(
+  footprintsMm: Array<{ x: number; y: number }>,
+  bedXMm: number,
+  bedYMm: number,
+  packingEfficiency = 0.65,
+  spacingMm = 6
+): number {
+  if (footprintsMm.length === 0) return 1;
+  const usable = bedXMm * bedYMm * packingEfficiency;
+  let area = 0;
+  for (const f of footprintsMm) {
+    // Any single object that cannot fit even alone keeps its own plate
+    if (f.x > bedXMm || f.y > bedYMm) return footprintsMm.length;
+    area += (f.x + spacingMm) * (f.y + spacingMm);
+  }
+  return Math.max(1, Math.ceil(area / usable));
 }
 
 async function parseZipBuffer(

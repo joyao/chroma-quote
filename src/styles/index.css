@@ -1363,7 +1363,7 @@ textarea {
 
 .printed-card-media {
   position: relative;
-  height: 146px;
+  height: 196px;
   overflow: hidden;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
@@ -1779,7 +1779,7 @@ textarea {
   }
 
   .printed-card-media {
-    height: 132px;
+    height: 184px;
   }
 
   .filament-swatch-hero {
@@ -2055,3 +2055,27 @@ textarea {
   }
 }
 
+
+/* MakerWorld → .3mf exact data step */
+.mw-3mf-dropzone {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed rgba(21, 128, 61, 0.45);
+  background: rgba(21, 128, 61, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.mw-3mf-dropzone.drag-over {
+  background: rgba(21, 128, 61, 0.14);
+  border-color: var(--ok);
+}
+.mw-3mf-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}

@@ -135,6 +135,36 @@ function roundTwoDecimals(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+function hexToRgb01(hex: string): [number, number, number] {
+  const cleaned = (hex || '').replace('#', '');
+  const n = parseInt(/^[0-9a-fA-F]{6}$/.test(cleaned) ? cleaned : '888888', 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function relativeLuminance(hex: string): number {
+  const [r, g, b] = hexToRgb01(hex).map((c) =>
+    c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  );
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * Relative flush multiplier for one AMS swap FROM → TO (1.0 ≈ an "average" swap).
+ * Mirrors Bambu Studio's flushing-volume matrix behavior:
+ *  - dark → light (e.g. black → white) needs the most flushing (up to 2.4×)
+ *  - light → dark is cheap, since the dark color hides residue
+ *  - near-identical colors need very little
+ */
+export function flushFactor(fromHex: string, toHex: string): number {
+  const lumFrom = Math.sqrt(relativeLuminance(fromHex));
+  const lumTo = Math.sqrt(relativeLuminance(toHex));
+  const [r1, g1, b1] = hexToRgb01(fromHex);
+  const [r2, g2, b2] = hexToRgb01(toHex);
+  const colorDist = Math.sqrt((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) / Math.sqrt(3);
+  const factor = 0.45 + 1.6 * Math.max(0, lumTo - lumFrom) + 0.55 * colorDist;
+  return Math.max(0.35, Math.min(2.4, factor));
+}
+
 export function calculateServerQuote(
   req: QuoteRequest,
   filaments: AdminFilament[],
@@ -187,14 +217,27 @@ export function calculateServerQuote(
 
   // Resolve colors and normalize shares
   const filamentMap = new Map(filaments.map((f) => [f.id, f]));
-  const requestedColors = (req.colors || [])
-    .map((c) => ({
-      filament: filamentMap.get(c.filamentId),
-      sharePercent: Math.max(1, c.sharePercent || 0),
-    }))
-    .filter((entry): entry is { filament: AdminFilament; sharePercent: number } =>
-      Boolean(entry.filament)
-    );
+
+  // Exact per-filament grams from a sliced Bambu .3mf (used_g per AMS slot already includes flush + prime tower)
+  const slicerPerFilament = useDirectMetrics
+    ? (direct!.perFilamentGrams || [])
+        .map((g) => ({ filament: filamentMap.get(g.filamentId), grams: Math.max(0, g.grams || 0) }))
+        .filter((g): g is { filament: AdminFilament; grams: number } =>
+          Boolean(g.filament) && g.grams > 0
+        )
+    : [];
+  const useSlicerExact = slicerPerFilament.length > 0;
+
+  const requestedColors = useSlicerExact
+    ? slicerPerFilament.map((g) => ({ filament: g.filament, sharePercent: g.grams }))
+    : (req.colors || [])
+        .map((c) => ({
+          filament: filamentMap.get(c.filamentId),
+          sharePercent: Math.max(1, c.sharePercent || 0),
+        }))
+        .filter((entry): entry is { filament: AdminFilament; sharePercent: number } =>
+          Boolean(entry.filament)
+        );
 
   const activeColors =
     requestedColors.length > 0
@@ -209,24 +252,119 @@ export function calculateServerQuote(
     ? Math.max(activeColors.length - 1, Math.min(2000, Math.round(req.colorChanges || 0)))
     : 0;
 
+  // ---- Plate planning ----
+  // Direct metrics (sliced .3mf / MakerWorld): the sliced job may span several plates. If the
+  // objects can be re-packed onto fewer A1 plates, and several copies fit on one plate, we save
+  // per-plate overhead (heat-up, bed leveling, prime line) and multicolor purge per plate.
+  const bedArea = pricing.buildVolumeX * pricing.buildVolumeY * 0.65;
+  const originalPlates = useDirectMetrics
+    ? Math.max(1, Math.round(direct!.originalPlates || 1))
+    : 1;
+  const targetPlates = useDirectMetrics
+    ? Math.max(1, Math.min(originalPlates, Math.round(direct!.targetPlates || originalPlates)))
+    : 1;
+  const footprint = useDirectMetrics ? direct!.footprintMm : undefined;
+  const copiesPerPlate =
+    useDirectMetrics && targetPlates === 1 && footprint && footprint.x > 0 && footprint.y > 0 &&
+    footprint.x <= pricing.buildVolumeX && footprint.y <= pricing.buildVolumeY
+      ? Math.max(1, Math.floor(bedArea / ((footprint.x + 6) * (footprint.y + 6))))
+      : 1;
+
+  // Number of physical print runs. For direct metrics, purge/prime-tower is per RUN.
   const batchPlates = useDirectMetrics
-    ? quantity
+    ? Math.ceil(quantity / copiesPerPlate) * targetPlates
     : Math.max(
         1,
         Math.ceil(
-          (quantity * Math.max(1, scaledDimensionsMm.x * scaledDimensionsMm.y)) /
-            (pricing.buildVolumeX * pricing.buildVolumeY * 0.65)
+          (quantity * Math.max(1, scaledDimensionsMm.x * scaledDimensionsMm.y)) / bedArea
         )
       );
 
-  // Sequential Print-by-Object / pure Layer-Split only switches once per color (no prime tower needed)
-  const needsPrimeTower = effectiveSwaps > activeColors.length - 1;
-  const totalPurgeGramsAllColors =
-    isMulticolor && !useDirectMetrics
-      ? (effectiveSwaps * pricing.amsPurgeGramsPerSwap +
-          (needsPrimeTower ? pricing.amsPrimeTowerGrams : 0)) *
-        batchPlates
-      : 0;
+  // ---- Weighted AMS flush model (per plate) ----
+  // Every swap flushes the INCOMING filament through the nozzle, so purge grams are charged
+  // to the incoming filament at its own price. Dark → light needs far more flushing than
+  // light → dark (same idea as Bambu Studio's flushing-volume matrix).
+  const activeIds = activeColors.map((c) => c.filament.id);
+  const activeIdSet = new Set(activeIds);
+  const transitions: Array<{ from: AdminFilament; to: AdminFilament; count: number }> = [];
+
+  const providedTransitions = (req.swapTransitions || []).slice(0, 64).filter(
+    (tr) =>
+      tr.count > 0 &&
+      tr.fromFilamentId !== tr.toFilamentId &&
+      activeIdSet.has(tr.fromFilamentId) &&
+      activeIdSet.has(tr.toFilamentId)
+  );
+
+  // In slicer-exact mode, purge is already inside each slot's used_g. Only EXTRA swaps created by
+  // merging differently-colored plates into one plate (sent explicitly by the client) are added.
+  if (isMulticolor && (!useSlicerExact || providedTransitions.length > 0)) {
+    if (providedTransitions.length > 0) {
+      for (const tr of providedTransitions) {
+        transitions.push({
+          from: filamentMap.get(tr.fromFilamentId)!,
+          to: filamentMap.get(tr.toFilamentId)!,
+          count: Math.min(2000, Math.round(tr.count)),
+        });
+      }
+    } else {
+      // No exact list: assume AMS cycles through the colors in order (A→B→C→A→…)
+      const pairCounts = new Map<string, number>();
+      for (let k = 0; k < effectiveSwaps; k++) {
+        const fromIdx = k % activeIds.length;
+        const toIdx = (k + 1) % activeIds.length;
+        const key = `${fromIdx}>${toIdx}`;
+        pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+      }
+      for (const [key, count] of pairCounts.entries()) {
+        const [fromIdx, toIdx] = key.split('>').map(Number);
+        transitions.push({
+          from: activeColors[fromIdx].filament,
+          to: activeColors[toIdx].filament,
+          count,
+        });
+      }
+    }
+  }
+
+  const totalTransitionSwaps = transitions.reduce((sum, tr) => sum + tr.count, 0);
+  // Sequential By-Object / pure layer-split only switches once per color → no prime tower
+  const needsPrimeTower =
+    isMulticolor && transitions.length > 0 && totalTransitionSwaps > activeColors.length - 1;
+
+  const purgeGramsPerPlateById = new Map<string, number>();
+  const swapInCountById = new Map<string, number>();
+  for (const tr of transitions) {
+    const grams = pricing.amsPurgeGramsPerSwap * flushFactor(tr.from.colorHex, tr.to.colorHex);
+    purgeGramsPerPlateById.set(
+      tr.to.id,
+      (purgeGramsPerPlateById.get(tr.to.id) || 0) + grams * tr.count
+    );
+    swapInCountById.set(tr.to.id, (swapInCountById.get(tr.to.id) || 0) + tr.count);
+  }
+  if (needsPrimeTower) {
+    // Every active color prints its own layers of the prime tower
+    const towerShare = pricing.amsPrimeTowerGrams / activeColors.length;
+    for (const id of activeIds) {
+      purgeGramsPerPlateById.set(id, (purgeGramsPerPlateById.get(id) || 0) + towerShare);
+    }
+  }
+
+  // MakerWorld page weight already INCLUDES purge → carve the estimate out (capped at 50%)
+  const directTotalGrams = useDirectMetrics ? Math.max(0.5, direct!.weightGrams) * quantity : 0;
+  let purgeScale = 1;
+  if (useDirectMetrics && !useSlicerExact) {
+    const rawPurgeTotal =
+      Array.from(purgeGramsPerPlateById.values()).reduce((s, g) => s + g, 0) * batchPlates;
+    const cap = directTotalGrams * 0.5;
+    if (rawPurgeTotal > cap && rawPurgeTotal > 0) purgeScale = cap / rawPurgeTotal;
+  }
+  const directPurgeTotal = useDirectMetrics && !useSlicerExact
+    ? Array.from(purgeGramsPerPlateById.values()).reduce((s, g) => s + g, 0) *
+      batchPlates *
+      purgeScale
+    : 0;
+  const slicerGramsTotal = slicerPerFilament.reduce((s, g) => s + g.grams, 0) || 1;
 
   const wasteMultiplier = 1 + Math.max(0, pricing.wasteFactorPercent) / 100;
 
@@ -238,13 +376,19 @@ export function calculateServerQuote(
 
   const perColorUsage: PerColorUsage[] = activeColors.map(({ filament, sharePercent }) => {
     const share = sharePercent / totalShare;
-    const modelGrams = useDirectMetrics
-      ? Math.max(0.5, direct!.weightGrams) * share * quantity
-      : singlePartPlasticCm3 * share * filament.densityGPerCm3 * quantity;
+    let modelGrams: number;
+    if (useSlicerExact) {
+      // Scale slot grams so they always sum to the sliced total weight
+      modelGrams =
+        (sharePercent / slicerGramsTotal) * Math.max(0.5, direct!.weightGrams) * quantity;
+    } else if (useDirectMetrics) {
+      modelGrams = Math.max(0, directTotalGrams - directPurgeTotal) * share;
+    } else {
+      modelGrams = singlePartPlasticCm3 * share * filament.densityGPerCm3 * quantity;
+    }
+    // Slicer-exact: only EXTRA purge from merging plates (base purge already inside used_g)
     const purgeGrams =
-      isMulticolor && !useDirectMetrics
-        ? totalPurgeGramsAllColors / activeColors.length
-        : 0;
+      (purgeGramsPerPlateById.get(filament.id) || 0) * batchPlates * purgeScale;
     const wasteGrams = modelGrams * (wasteMultiplier - 1);
     const totalGrams = modelGrams + wasteGrams + purgeGrams;
 
@@ -282,6 +426,8 @@ export function calculateServerQuote(
       purgeGrams: roundOneDecimal(purgeGrams),
       totalGrams: roundOneDecimal(totalGrams),
       materialCostTwd: roundMoney(modelCost + purgeCost),
+      purgeCostTwd: roundMoney(purgeCost),
+      swapInCount: (swapInCountById.get(filament.id) || 0) * batchPlates,
       stockCheck,
       shortageGrams,
     };
@@ -345,8 +491,23 @@ export function calculateServerQuote(
   // Print time estimation
   let estimatedPrintHours: number;
   if (useDirectMetrics) {
+    // Sliced time already contains one heat-up/leveling overhead per ORIGINAL plate.
+    const overheadHours = pricing.heatupMinutes / 60;
+    const pureJobHours = Math.max(
+      0.05,
+      direct!.printHours - originalPlates * overheadHours
+    );
+    const extraSwapHours =
+      useSlicerExact && transitions.length > 0
+        ? (totalTransitionSwaps * pricing.amsSwapSeconds * batchPlates) / 3600
+        : 0;
     estimatedPrintHours = roundTwoDecimals(
-      Math.max(0.1, direct!.printHours * quantity * controlTimeMultiplier)
+      Math.max(
+        0.1,
+        pureJobHours * quantity * controlTimeMultiplier +
+          batchPlates * overheadHours +
+          extraSwapHours
+      )
     );
   } else {
     const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
@@ -361,7 +522,10 @@ export function calculateServerQuote(
       (totalExtrudedMm3 / effectiveFlowMm3PerSec) *
       supportTimeFactor *
       controlTimeMultiplier;
-    const swapSecondsTotal = effectiveSwaps * pricing.amsSwapSeconds * batchPlates;
+    const swapSecondsTotal =
+      (transitions.length > 0 ? totalTransitionSwaps : effectiveSwaps) *
+      pricing.amsSwapSeconds *
+      batchPlates;
     const heatupSecondsTotal = pricing.heatupMinutes * 60 * batchPlates;
     estimatedPrintHours = roundTwoDecimals(
       Math.max(0.15, (extrusionSeconds + swapSecondsTotal + heatupSecondsTotal) / 3600)
@@ -449,6 +613,15 @@ export function calculateServerQuote(
     estimatedWeightGrams: roundOneDecimal(totalModelGrams + totalPurgeGrams),
     modelWeightGrams: roundOneDecimal(totalModelGrams),
     purgeWeightGrams: roundOneDecimal(totalPurgeGrams),
+    purgeMethod: useSlicerExact
+      ? 'slicer_exact'
+      : transitions.length > 0
+      ? 'weighted_transitions'
+      : 'none',
+    totalSwaps: totalTransitionSwaps * batchPlates,
+    primeTowerUsed: needsPrimeTower,
+    platesUsed: batchPlates,
+    copiesPerPlate,
     estimatedPrintHours,
     perColorUsage,
     appliedExtraFees,

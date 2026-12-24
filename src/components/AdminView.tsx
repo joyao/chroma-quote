@@ -2006,16 +2006,84 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </div>
 
                 <div className="field">
-                  <label className="field-label">Photo URL (optional)</label>
-                  <input
-                    className="input"
-                    type="url"
-                    placeholder="https://..."
-                    value={editingPrinted.imageUrl}
-                    onChange={(e) =>
-                      setEditingPrinted({ ...editingPrinted, imageUrl: e.target.value })
-                    }
-                  />
+                  <label className="field-label">
+                    <span>{locale === 'zh-TW' ? '成品圖片（上傳或貼網址）' : 'Product Photo (Upload or URL)'}</span>
+                  </label>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <input
+                      className="input"
+                      type="text"
+                      placeholder="./images/stock/... or https://..."
+                      value={(editingPrinted.imageUrl || '').startsWith('data:') ? '(Uploaded photo)' : editingPrinted.imageUrl || ''}
+                      onChange={(e) =>
+                        setEditingPrinted({ ...editingPrinted, imageUrl: e.target.value })
+                      }
+                    />
+                    <label
+                      className="btn btn-secondary btn-sm"
+                      style={{ cursor: 'pointer', flexShrink: 0, margin: 0 }}
+                    >
+                      <span>{locale === 'zh-TW' ? '上傳照片' : 'Upload'}</span>
+                      <input
+                        id="input-printed-photo-upload"
+                        type="file"
+                        accept="image/*"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            const img = new Image();
+                            img.onload = () => {
+                              const maxW = 720;
+                              const ratio = Math.min(1, maxW / img.width);
+                              const canvas = document.createElement('canvas');
+                              canvas.width = Math.max(1, Math.round(img.width * ratio));
+                              canvas.height = Math.max(1, Math.round(img.height * ratio));
+                              const ctx = canvas.getContext('2d');
+                              if (ctx) {
+                                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                                const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+                                setEditingPrinted((prev) =>
+                                  prev ? { ...prev, imageUrl: dataUrl } : prev
+                                );
+                              }
+                            };
+                            if (typeof reader.result === 'string') {
+                              img.src = reader.result;
+                            }
+                          };
+                          reader.readAsDataURL(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {editingPrinted.imageUrl && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                      <img
+                        src={editingPrinted.imageUrl}
+                        alt="Preview"
+                        style={{
+                          width: 68,
+                          height: 51,
+                          objectFit: 'cover',
+                          borderRadius: 6,
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          setEditingPrinted({ ...editingPrinted, imageUrl: '' })
+                        }
+                      >
+                        {locale === 'zh-TW' ? '移除圖片' : 'Remove'}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="field">
@@ -2102,20 +2170,35 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     <tr key={item.id}>
                       <td data-label="Item" className="cell-primary">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                          <div style={{ display: 'flex', gap: 2 }}>
-                            {(item.colorHexes.length > 0 ? item.colorHexes : ['#C75B39']).slice(0, 3).map((hex, idx) => (
-                              <span
-                                key={idx}
-                                style={{
-                                  width: 14,
-                                  height: 28,
-                                  borderRadius: 4,
-                                  backgroundColor: hex,
-                                  border: '1px solid rgba(24,24,27,0.18)',
-                                }}
-                              />
-                            ))}
-                          </div>
+                          {item.imageUrl ? (
+                            <img
+                              src={item.imageUrl}
+                              alt={locale === 'zh-TW' ? item.nameZh : item.name}
+                              style={{
+                                width: 48,
+                                height: 36,
+                                objectFit: 'cover',
+                                borderRadius: 6,
+                                border: '1px solid var(--border-subtle)',
+                                flexShrink: 0,
+                              }}
+                            />
+                          ) : (
+                            <div style={{ display: 'flex', gap: 2 }}>
+                              {(item.colorHexes.length > 0 ? item.colorHexes : ['#C75B39']).slice(0, 3).map((hex, idx) => (
+                                <span
+                                  key={idx}
+                                  style={{
+                                    width: 14,
+                                    height: 28,
+                                    borderRadius: 4,
+                                    backgroundColor: hex,
+                                    border: '1px solid rgba(24,24,27,0.18)',
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          )}
                           <div>
                             <div style={{ fontWeight: 600 }}>
                               {locale === 'zh-TW' ? item.nameZh : item.name}

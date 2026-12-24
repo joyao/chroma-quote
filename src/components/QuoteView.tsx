@@ -32,7 +32,11 @@ import {
   parseMakerWorldSmartText,
   parseMakerWorldUrl,
 } from '../../shared/makerworld';
-import type { ParsedModel } from '../lib/meshParser';
+import {
+  estimatePartLayerSwaps,
+  estimatePlatesNeeded,
+  type ParsedModel,
+} from '../lib/meshParser';
 import { inspectMakerWorldLink, requestQuote } from '../lib/api';
 import {
   buildMakerWorldBookmarklet,
@@ -94,6 +98,9 @@ interface QuoteViewProps {
   onAppendFiles: (files: File[]) => void;
   onLoadSample: (kind: 'planter' | 'bracket') => void;
   onSelectZipPart: (partId: string) => void;
+  onSplitToParts: () => void;
+  onSplitToObjects: () => void;
+  onMergeToSingle: () => void;
 }
 
 export const QuoteView: React.FC<QuoteViewProps> = ({
@@ -108,6 +115,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   onAppendFiles,
   onLoadSample,
   onSelectZipPart,
+  onSplitToParts,
+  onSplitToObjects,
+  onMergeToSingle,
 }) => {
   const t = TRANSLATIONS[locale];
   const mwFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -134,7 +144,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [wallLoops, setWallLoops] = useState(3);
   const [supports, setSupports] = useState<SupportLevel>('none');
   const [multicolorMode, setMulticolorMode] = useState<'component' | 'layer' | 'painted'>('component');
-  const [printByObjectSequential, setPrintByObjectSequential] = useState(true);
+  const [printByObjectSequential, setPrintByObjectSequential] = useState(false);
+  const [consolidatePlates, setConsolidatePlates] = useState(true);
+  const [mwDragOver, setMwDragOver] = useState(false);
   const [componentColorMap, setComponentColorMap] = useState<Record<string, string>>({});
   const [activeComponentId, setActiveComponentId] = useState<string | null>(null);
   const [colorChanges, setColorChanges] = useState(18);
@@ -253,9 +265,15 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   );
 
   const hasComponents = Boolean(model?.components && model.components.length > 1);
+  const hierarchy = model?.componentHierarchy || (hasComponents ? 'parts' : 'single');
+  const isSeparateObjects = hierarchy === 'objects' && hasComponents;
+  const isSingleObjectParts = hierarchy === 'parts' && hasComponents;
+  const canSplitShells = Boolean(
+    model?.detectedShells && model.detectedShells.length > 1
+  );
   const isComponentColorMode = Boolean(model && multicolorMode === 'component');
 
-  // Auto-initialize per-component filament assignments when a multi-component model is loaded
+  // Auto-initialize per-component filament assignments when components change
   useEffect(() => {
     if (!model?.components || model.components.length <= 1) {
       setActiveComponentId(null);
@@ -279,13 +297,17 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
     const nextMap: Record<string, string> = {};
     model.components.forEach((comp, idx) => {
-      nextMap[comp.id] = paletteIds[idx % paletteIds.length];
+      const slot =
+        comp.defaultSlotIndex !== undefined
+          ? comp.defaultSlotIndex
+          : idx;
+      nextMap[comp.id] = paletteIds[slot % paletteIds.length];
     });
     setComponentColorMap(nextMap);
     setActiveComponentId(model.components[0].id);
     setMulticolorMode('component');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileName, model?.components?.length]);
+  }, [model?.fileName, model?.componentHierarchy, model?.components?.length]);
 
   const resolvedSelectedFilaments = useMemo(() => {
     const resolved: Array<{ filament: PublicFilament; sharePercent: number }> = [];
@@ -338,6 +360,56 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }));
   }, [isComponentColorMode, model?.components, resolvedComponentFilaments, resolvedSelectedFilaments]);
 
+  // Bambu Studio accurate swap simulation (explicit from→to transitions so purge can be weighted)
+  //  - Parts inside ONE Object: always By Layer, using each Part's real Z range
+  //  - Separate Objects: By Layer from Z=0 (default) or By Object (one switch per color group)
+  const partLayerSwapInfo = useMemo(() => {
+    if (
+      !isComponentColorMode ||
+      !hasComponents ||
+      !model?.components ||
+      effectiveFilamentsForQuote.length <= 1
+    ) {
+      return null;
+    }
+    const idMap: Record<string, string> = {};
+    for (const comp of model.components) {
+      idMap[comp.id] = resolvedComponentFilaments[comp.id]?.id || '';
+    }
+    if (isSeparateObjects && printByObjectSequential) {
+      // Print objects grouped by color: A A A → B B → C (N-1 switches, no prime tower)
+      const order: string[] = [];
+      for (const comp of model.components) {
+        const fid = idMap[comp.id];
+        if (fid && !order.includes(fid)) order.push(fid);
+      }
+      const transitions = order.slice(1).map((toId, i) => ({
+        fromFilamentId: order[i],
+        toFilamentId: toId,
+        count: 1,
+      }));
+      return {
+        totalSwaps: transitions.length,
+        overlappingLayers: 0,
+        totalLayers: 0,
+        transitions,
+      };
+    }
+    return estimatePartLayerSwaps(model.components, idMap, scalePercent, layerHeightMm, {
+      groundAll: isSeparateObjects,
+    });
+  }, [
+    isComponentColorMode,
+    hasComponents,
+    isSeparateObjects,
+    printByObjectSequential,
+    model?.components,
+    resolvedComponentFilaments,
+    effectiveFilamentsForQuote.length,
+    scalePercent,
+    layerHeightMm,
+  ]);
+
   const mwTotalPrintHours = Math.max(0.05, mwHours + mwMins / 60);
   const usingMakerWorldSpecs = Boolean(
     sourceMode === 'makerworld' && mwData && mwWeightGrams > 0 && mwTotalPrintHours > 0
@@ -348,6 +420,49 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       useExact3mfData &&
       model.slicerMetadata.totalWeightGrams > 0 &&
       model.slicerMetadata.totalPrintSeconds > 0
+  );
+
+  // Multi-plate sliced .3mf: can its objects be re-packed onto fewer A1 plates?
+  const plateConsolidation = useMemo(() => {
+    const meta = model?.slicerMetadata;
+    if (!using3mfSlicerSpecs || !meta || !model) return null;
+    const footprints =
+      isSeparateObjects && model.components
+        ? model.components.map((c) => ({
+            x: (c.dimensionsMm?.x ?? 0) * (scalePercent / 100),
+            y: (c.dimensionsMm?.y ?? 0) * (scalePercent / 100),
+          }))
+        : [];
+    const originalPlates = Math.max(1, meta.plateCount);
+    const minPlates =
+      footprints.length > 0
+        ? Math.min(
+            originalPlates,
+            estimatePlatesNeeded(footprints, catalog.printer.xMm, catalog.printer.yMm)
+          )
+        : originalPlates;
+    // Footprint of ONE copy of the whole job (only meaningful when it all fits on one plate)
+    let footprintMm: { x: number; y: number } | undefined;
+    if (footprints.length > 0) {
+      const area = footprints.reduce((s, f) => s + (f.x + 6) * (f.y + 6), 0);
+      const side = Math.sqrt(area / 0.85) - 6;
+      footprintMm = { x: Math.round(side), y: Math.round(side) };
+    } else if (originalPlates === 1) {
+      footprintMm = {
+        x: Math.round(model.dimensionsMm.x * (scalePercent / 100)),
+        y: Math.round(model.dimensionsMm.y * (scalePercent / 100)),
+      };
+    }
+    return {
+      originalPlates,
+      minPlates,
+      canConsolidate: minPlates < originalPlates,
+      footprintMm,
+    };
+  }, [using3mfSlicerSpecs, model, isSeparateObjects, scalePercent, catalog.printer]);
+
+  const consolidationActive = Boolean(
+    plateConsolidation?.canConsolidate && consolidatePlates
   );
   const hasQuoteSource = Boolean(usingMakerWorldSpecs || model);
 
@@ -473,6 +588,28 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         const activeMwProfile = mwData?.profiles.find(
           (p) => p.profileId === mwSelectedProfileId
         );
+
+        // Map each sliced AMS slot (used_g already includes its flush) to the chosen catalog filament
+        const buildSlicerPerFilament = () => {
+          const meta = model?.slicerMetadata;
+          if (!meta || meta.filaments.length === 0) return undefined;
+          const grams = new Map<string, number>();
+          meta.filaments.forEach((sf, idx) => {
+            const slotIdx = parseInt(sf.slotId, 10) - 1;
+            let filId: string | undefined;
+            if (isComponentColorMode && model?.components && model.components.length > 1) {
+              const comp = model.components.find((c) => c.defaultSlotIndex === slotIdx);
+              if (comp) filId = resolvedComponentFilaments[comp.id]?.id;
+            }
+            if (!filId) filId = colors[idx]?.filamentId || colors[0]?.filamentId;
+            if (filId) grams.set(filId, (grams.get(filId) || 0) + sf.usedGrams);
+          });
+          return Array.from(grams.entries()).map(([filamentId, g]) => ({
+            filamentId,
+            grams: g,
+          }));
+        };
+
         const directMetrics = usingMakerWorldSpecs
           ? {
               weightGrams: mwWeightGrams,
@@ -480,6 +617,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               sourceUrl: mwData?.canonicalUrl,
               modelTitle: mwData?.title,
               profileName: activeMwProfile?.title,
+              originalPlates: activeMwProfile?.plateCount || 1,
             }
           : using3mfSlicerSpecs && model?.slicerMetadata
           ? {
@@ -487,8 +625,34 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               printHours: model.slicerMetadata.totalPrintSeconds / 3600,
               sourceUrl: mwData?.canonicalUrl,
               modelTitle: model.fileName,
+              perFilamentGrams: buildSlicerPerFilament(),
+              originalPlates: plateConsolidation?.originalPlates,
+              targetPlates: consolidationActive
+                ? plateConsolidation?.minPlates
+                : plateConsolidation?.originalPlates,
+              footprintMm:
+                consolidationActive && plateConsolidation?.minPlates === 1
+                  ? plateConsolidation.footprintMm
+                  : plateConsolidation?.originalPlates === 1
+                  ? plateConsolidation.footprintMm
+                  : undefined,
             }
           : undefined;
+
+        const computedSwaps =
+          effectiveFilamentsForQuote.length <= 1
+            ? 0
+            : multicolorMode === 'layer'
+            ? effectiveFilamentsForQuote.length - 1
+            : multicolorMode === 'component' && partLayerSwapInfo
+            ? partLayerSwapInfo.totalSwaps
+            : colorChanges;
+
+        // Sliced .3mf already contains its own purge; only merged plates create EXTRA swaps
+        const sendTransitions =
+          partLayerSwapInfo &&
+          partLayerSwapInfo.transitions.length > 0 &&
+          (!using3mfSlicerSpecs || consolidationActive);
 
         const res = await requestQuote({
           fileName: usingMakerWorldSpecs
@@ -507,13 +671,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             filamentId: s.filament.id,
             sharePercent: s.sharePercent,
           })),
-          colorChanges:
-            effectiveFilamentsForQuote.length > 1
-              ? multicolorMode === 'layer' ||
-                (multicolorMode === 'component' && printByObjectSequential)
-                ? effectiveFilamentsForQuote.length - 1
-                : colorChanges
-              : 0,
+          colorChanges: computedSwaps,
+          ...(sendTransitions ? { swapTransitions: partLayerSwapInfo!.transitions } : {}),
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
           ...(directMetrics ? { directMetrics } : {}),
@@ -549,7 +708,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     supports,
     effectiveFilamentsForQuote,
     multicolorMode,
-    printByObjectSequential,
+    isComponentColorMode,
+    resolvedComponentFilaments,
+    colors,
+    plateConsolidation,
+    consolidationActive,
+    partLayerSwapInfo,
     colorChanges,
     selectedExtraFeeIds,
     effectiveSelectedControls,
@@ -864,6 +1028,56 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   </span>
                 </div>
 
+                <div
+                  id="mw-3mf-dropzone"
+                  className={`mw-3mf-dropzone ${mwDragOver ? 'drag-over' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setMwDragOver(true);
+                  }}
+                  onDragLeave={() => setMwDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setMwDragOver(false);
+                    const files = Array.from(e.dataTransfer.files || []);
+                    if (files.length > 0) {
+                      onFilesSelected(files);
+                      setSourceMode('file');
+                    }
+                  }}
+                >
+                  <div style={{ fontSize: 12.5, fontWeight: 700 }}>
+                    {t.mwExactTitle}
+                  </div>
+                  <ol className="mw-3mf-steps">
+                    <li>{t.mwExactStep1}</li>
+                    <li>{t.mwExactStep2}</li>
+                  </ol>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <a
+                      id="btn-mw-open-download"
+                      href={mwData.canonicalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-secondary btn-sm"
+                      style={{ flex: 1, justifyContent: 'center' }}
+                    >
+                      <ExternalLink size={13} />
+                      <span>{t.mwExactOpenBtn}</span>
+                    </a>
+                    <button
+                      type="button"
+                      id="btn-mw-drop-3mf"
+                      className="btn btn-primary btn-sm"
+                      style={{ flex: 1, justifyContent: 'center' }}
+                      onClick={() => mwFileInputRef.current?.click()}
+                    >
+                      <Upload size={13} />
+                      <span>{t.mwExactUploadBtn}</span>
+                    </button>
+                  </div>
+                </div>
+
                 {mwData.profiles.length > 0 && (
                   <div className="field" style={{ marginTop: 12 }}>
                     <label className="field-label" htmlFor="select-mw-profile">
@@ -1151,6 +1365,43 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   />
                   <span>{t.bambu3mfToggle}</span>
                 </label>
+
+                {plateConsolidation?.canConsolidate && (
+                  <label
+                    id="plate-consolidation-toggle"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 7,
+                      fontSize: 12,
+                      cursor: 'pointer',
+                      marginTop: 8,
+                      padding: '8px 10px',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'rgba(255,255,255,0.75)',
+                      border: '1px solid rgba(21,128,61,0.2)',
+                    }}
+                  >
+                    <input
+                      id="checkbox-consolidate-plates"
+                      type="checkbox"
+                      checked={consolidatePlates}
+                      onChange={(e) => setConsolidatePlates(e.target.checked)}
+                      style={{ accentColor: 'var(--ok)', marginTop: 2 }}
+                    />
+                    <span style={{ lineHeight: 1.45 }}>
+                      <strong>
+                        {locale === 'zh-TW'
+                          ? `合併排盤重新估價：原檔 ${plateConsolidation.originalPlates} 盤 → ${plateConsolidation.minPlates} 盤`
+                          : `Re-pack & re-quote: ${plateConsolidation.originalPlates} plates → ${plateConsolidation.minPlates}`}
+                      </strong>
+                      <br />
+                      <span style={{ color: 'var(--ink-secondary)' }}>
+                        {t.plateConsolidationHint}
+                      </span>
+                    </span>
+                  </label>
+                )}
               </div>
             )}
           </>
@@ -1326,6 +1577,97 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
             {isComponentColorMode && model ? (
               <div className="ams-slots-list" id="component-color-list">
+                {canSplitShells && (
+                  <div
+                    id="bambu-split-toolbar"
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--bg-canvas)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        fontSize: 12,
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span>
+                        {hierarchy === 'single'
+                          ? locale === 'zh-TW'
+                            ? `偵測到 ${model.detectedShells!.length} 個可拆分外殼`
+                            : `${model.detectedShells!.length} separable shells detected`
+                          : hierarchy === 'parts'
+                          ? locale === 'zh-TW'
+                            ? `同一物件（${model.components?.length} 個零件 · 逐層列印）`
+                            : `Single Object (${model.components?.length} Parts · By Layer)`
+                          : locale === 'zh-TW'
+                          ? `${model.components?.length} 個獨立物件（已落底排盤 · 可逐件列印）`
+                          : `${model.components?.length} Separate Objects (On Bed · By Object OK)`}
+                      </span>
+                      <span
+                        className={`badge ${
+                          hierarchy === 'objects'
+                            ? 'badge-ok'
+                            : hierarchy === 'parts'
+                            ? 'badge-warn'
+                            : 'badge-neutral'
+                        }`}
+                      >
+                        {hierarchy === 'objects'
+                          ? 'Objects'
+                          : hierarchy === 'parts'
+                          ? 'Parts'
+                          : '1 Object'}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {hierarchy !== 'parts' && (
+                        <button
+                          type="button"
+                          id="btn-split-to-parts"
+                          className="btn btn-secondary btn-sm"
+                          style={{ flex: 1 }}
+                          onClick={onSplitToParts}
+                        >
+                          <span>{t.splitToPartsBtn}</span>
+                        </button>
+                      )}
+                      {hierarchy !== 'objects' && (
+                        <button
+                          type="button"
+                          id="btn-split-to-objects"
+                          className="btn btn-primary btn-sm"
+                          style={{ flex: 1 }}
+                          onClick={onSplitToObjects}
+                        >
+                          <span>{t.splitToObjectsBtn}</span>
+                        </button>
+                      )}
+                      {hierarchy !== 'single' && (
+                        <button
+                          type="button"
+                          id="btn-merge-single"
+                          className="btn btn-ghost btn-sm"
+                          onClick={onMergeToSingle}
+                        >
+                          <span>{t.mergeSingleBtn}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {hasComponents && model.components ? (
                   (() => {
                     const totalCompVol =
@@ -1617,51 +1959,98 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
             {effectiveFilamentsForQuote.length > 1 &&
               (isComponentColorMode ? (
-                <div style={{ marginTop: 12 }}>
-                  <label
-                    className={`addon-item ${printByObjectSequential ? 'checked' : ''}`}
-                    style={{ alignItems: 'center' }}
+                using3mfSlicerSpecs && !consolidationActive ? (
+                  <div
+                    id="slicer-3mf-sequence-notice"
+                    className="stock-banner ok"
+                    style={{ marginTop: 12, flexDirection: 'column', gap: 6 }}
                   >
-                    <div className="addon-left">
-                      <input
-                        id="checkbox-print-by-object-seq"
-                        type="checkbox"
-                        checked={printByObjectSequential}
-                        onChange={(e) => setPrintByObjectSequential(e.target.checked)}
-                      />
-                      <div>
-                        <div className="addon-name" style={{ fontSize: 12.5 }}>
-                          {t.printByObjectSeqLabel}
+                    <strong style={{ fontSize: 12 }}>
+                      {locale === 'zh-TW'
+                        ? `列印順序：依 .3mf 原始設定（${
+                            model?.slicerMetadata?.printSequence === 'by_object'
+                              ? '逐件列印'
+                              : '逐層列印'
+                          }）`
+                        : `Print sequence: from the .3mf (${
+                            model?.slicerMetadata?.printSequence === 'by_object'
+                              ? 'By object'
+                              : 'By layer'
+                          })`}
+                    </strong>
+                    <span style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+                      {t.slicerPurgeIncludedNotice}
+                    </span>
+                  </div>
+                ) : isSeparateObjects ? (
+                  <div style={{ marginTop: 12 }}>
+                    <label
+                      className={`addon-item ${printByObjectSequential ? 'checked' : ''}`}
+                      style={{ alignItems: 'center' }}
+                    >
+                      <div className="addon-left">
+                        <input
+                          id="checkbox-print-by-object-seq"
+                          type="checkbox"
+                          checked={printByObjectSequential}
+                          onChange={(e) => setPrintByObjectSequential(e.target.checked)}
+                        />
+                        <div>
+                          <div className="addon-name" style={{ fontSize: 12.5 }}>
+                            {t.printByObjectSeqLabel}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                    <span className="badge badge-ok mono">
-                      {printByObjectSequential
-                        ? `${effectiveFilamentsForQuote.length - 1} swaps · ${t.printByObjectSeqBadge}`
-                        : `${colorChanges} swaps`}
-                    </span>
-                  </label>
+                      <span className="badge badge-ok mono">
+                        {printByObjectSequential
+                          ? `${partLayerSwapInfo?.totalSwaps ?? effectiveFilamentsForQuote.length - 1} swaps · ${t.printByObjectSeqBadge}`
+                          : `${partLayerSwapInfo?.totalSwaps ?? colorChanges} swaps`}
+                      </span>
+                    </label>
 
-                  {!printByObjectSequential && (
-                    <div className="field" style={{ marginTop: 10 }}>
-                      <div className="field-label">
-                        <span>{t.colorChanges}</span>
-                        <span className="mono">{colorChanges} swaps</span>
+                    {!printByObjectSequential && partLayerSwapInfo && (
+                      <div
+                        id="objects-by-layer-notice"
+                        className="stock-banner low"
+                        style={{ marginTop: 10, flexDirection: 'column', gap: 6 }}
+                      >
+                        <strong style={{ fontSize: 12 }}>
+                          {locale === 'zh-TW'
+                            ? `列印順序：逐層列印（預設）· 共同高度 ${partLayerSwapInfo.overlappingLayers} 層需換色`
+                            : `Print sequence: By layer (default) · ${partLayerSwapInfo.overlappingLayers} shared layers need swaps`}
+                        </strong>
+                        <span style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+                          {t.objectsByLayerNotice}
+                        </span>
                       </div>
-                      <input
-                        type="range"
-                        min={effectiveFilamentsForQuote.length - 1}
-                        max={300}
-                        value={colorChanges}
-                        style={{ accentColor: 'var(--accent)' }}
-                        onChange={(e) => setColorChanges(Number(e.target.value))}
-                      />
-                      <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                        {t.colorChangesHint}
+                    )}
+                  </div>
+                ) : isSingleObjectParts && partLayerSwapInfo ? (
+                  <div
+                    id="parts-by-layer-notice"
+                    className="stock-banner low"
+                    style={{ marginTop: 12, flexDirection: 'column', gap: 6 }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 12 }}>
+                        {locale === 'zh-TW'
+                          ? '列印順序：逐層列印（By layer · 同物件不可逐件）'
+                          : 'Print Sequence: By Layer (Single Object cannot Print by Object)'}
+                      </strong>
+                      <span className="badge badge-warn mono">
+                        {partLayerSwapInfo.totalSwaps} swaps
+                        {partLayerSwapInfo.overlappingLayers > 0
+                          ? locale === 'zh-TW'
+                            ? ` · 重疊 ${partLayerSwapInfo.overlappingLayers} 層`
+                            : ` · ${partLayerSwapInfo.overlappingLayers} overlap layers`
+                          : ''}
                       </span>
                     </div>
-                  )}
-                </div>
+                    <span style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+                      {t.partsByLayerNotice}
+                    </span>
+                  </div>
+                ) : null
               ) : multicolorMode === 'layer' ? (
                 <div
                   className="field-label"
@@ -2055,8 +2444,19 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                         {u.brand} {locale === 'zh-TW' ? u.nameZh : u.name}
                       </span>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                       <span className="mono">{u.totalGrams} g</span>
+                      {u.purgeGrams > 0 && (
+                        <span
+                          className="badge badge-neutral mono"
+                          title={t.purgePerColorTitle}
+                          style={{ fontSize: 10.5 }}
+                        >
+                          {locale === 'zh-TW' ? '沖洗' : 'purge'} {u.purgeGrams}g
+                          {u.swapInCount ? ` · ${u.swapInCount}×` : ''}
+                          {u.purgeCostTwd ? ` · ${formatTwd(u.purgeCostTwd)}` : ''}
+                        </span>
+                      )}
                       {u.stockCheck === 'insufficient' && (
                         <span className="badge badge-danger">
                           {t.shortBy} {u.shortageGrams}g
@@ -2069,6 +2469,27 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   </div>
                 ))}
               </div>
+
+              {(quote.purgeMethod === 'weighted_transitions' ||
+                quote.purgeMethod === 'slicer_exact' ||
+                (quote.platesUsed ?? 1) > 1 ||
+                (quote.copiesPerPlate ?? 1) > 1) && (
+                <div
+                  id="purge-method-note"
+                  style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 6, lineHeight: 1.45 }}
+                >
+                  {quote.purgeMethod === 'slicer_exact'
+                    ? t.purgeMethodSlicer
+                    : quote.purgeMethod === 'weighted_transitions'
+                    ? `${t.purgeMethodWeighted}${quote.primeTowerUsed ? ` ${t.purgePrimeTowerIncluded}` : ''}`
+                    : ''}
+                  {(quote.platesUsed ?? 1) > 1 || (quote.copiesPerPlate ?? 1) > 1
+                    ? ` ${locale === 'zh-TW'
+                        ? `共 ${quote.platesUsed} 盤${(quote.copiesPerPlate ?? 1) > 1 ? `（每盤可放 ${quote.copiesPerPlate} 份）` : ''}`
+                        : `${quote.platesUsed} plate run(s)${(quote.copiesPerPlate ?? 1) > 1 ? ` (${quote.copiesPerPlate} copies per plate)` : ''}`}`
+                    : ''}
+                </div>
+              )}
 
               {/* Transparent Cost Breakdown Table */}
               {quote.showDetailedBreakdown && (

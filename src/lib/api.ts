@@ -26,7 +26,7 @@ import type {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const TOKEN_STORAGE_KEY = 'chroma_quote_admin_token';
-const DEMO_STORE_KEY = 'chroma_quote_demo_fallback_v3';
+const DEMO_STORE_KEY = 'chroma_quote_demo_fallback_v4';
 
 export type ApiConnectionMode = 'live' | 'demo';
 

@@ -18,8 +18,11 @@ import {
 import {
   appendModelFiles,
   createSampleModel,
+  mergeModelToSingle,
   parseModelFiles,
   selectZipPart,
+  splitModelToObjects,
+  splitModelToParts,
   type ParsedModel,
 } from './lib/meshParser';
 import type { Locale } from './i18n/translations';
@@ -147,6 +150,18 @@ export function App() {
     setModel((prev) => (prev ? selectZipPart(prev, partId) : prev));
   };
 
+  const handleSplitToParts = () => {
+    setModel((prev) => (prev ? splitModelToParts(prev) : prev));
+  };
+
+  const handleSplitToObjects = () => {
+    setModel((prev) => (prev ? splitModelToObjects(prev) : prev));
+  };
+
+  const handleMergeToSingle = () => {
+    setModel((prev) => (prev ? mergeModelToSingle(prev) : prev));
+  };
+
   const handleSelectFilamentFromCatalog = (filamentId: string) => {
     setColors((prev) => {
       if (prev.length <= 1) return [{ filamentId, sharePercent: 100 }];
@@ -179,6 +194,9 @@ export function App() {
             onAppendFiles={handleAppendFiles}
             onLoadSample={handleLoadSample}
             onSelectZipPart={handleSelectZipPart}
+            onSplitToParts={handleSplitToParts}
+            onSplitToObjects={handleSplitToObjects}
+            onMergeToSingle={handleMergeToSingle}
           />
         )}
 
