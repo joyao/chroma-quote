@@ -15,21 +15,25 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 - **Supported Formats**: `.STL` (Binary & ASCII), `.3MF`, `.OBJ`, and `.ZIP` archives (auto-extracts multi-part kits, ignores `__MACOSX/`, packs all parts on the build plate, and includes a part switcher dropdown).
 - **Exact Bambu Studio / MakerWorld `.3MF` Metadata**: Reads `Metadata/slice_info.config` (and `Metadata/plate_*.json`) inside `.3mf` files to extract exact sliced weight (`g`), print time, plate count, and AMS filament colors — and auto-matches them against your personal filament library.
 - **Interactive Three.js 3D Preview**: Calibrated build plate with fit/overflow checks (default `256 × 256 × 256 mm` for Bambu Lab A1 + AMS lite, configurable for any printer) and realistic finish shaders (`Matte`, `Glossy`, `Silk`, `Translucent`, `Sparkle`).
-- **Crisp Per-Layer Multicolor & AMS Preview**: Per-pixel WebGL fragment shader renders razor-sharp horizontal layer color boundaries even on vertical walls. Supports both **Layer Split (by Z height / exact Layer # & mm ranges, minimal `N - 1` swaps)** and **AMS Painted (multi-swap)** modes.
+- **Per-Component & Per-Layer Multicolor 3D Preview**:
+  - **By Component**: Automatically extracts individual sub-parts from multi-object `.3MF` files, `.OBJ` `o`/`g` groups, and multi-part `.ZIP` kits (as well as built-in multi-component samples) so you can assign a **different filament color & finish to each component** with live 3D rendering and exact per-spool volume shares.
+  - **Layer Split & AMS Painted**: Per-pixel WebGL fragment shader renders razor-sharp horizontal layer color boundaries even on vertical walls, supporting **Layer Split (by Z height / exact Layer # & mm ranges, minimal `N - 1` swaps)** and **AMS Painted (multi-swap)** modes.
 
 ### MakerWorld Integration (Desktop & Mobile)
 - **MakerWorld Link Mode**: Paste a `makerworld.com` link (including `#profileId-...`) to attach the model and quote directly from sliced weight & print time.
 - **Mobile Smart Paste**: One-tap **Paste** button extracts MakerWorld links, titles, weights (`65g` / `65克`), and print times (`2h 15m` / `2小時15分`) from Bambu Handy share text or copied page text.
 - **1-Click Browser Bookmarklet & Shareable Links**: Drag the built-in bookmarklet to your desktop bookmarks bar to send any open MakerWorld page's title, cover preview photo, weight, print time, and URL straight to ChromaQuote via `?mw=...&g=...&m=...&img=...`.
 
-### Personal Filament Library & Transparent Quoting
+### Personal Filament Library, Printed Stock & Transparent Quoting
 - **Visual Swatch Catalog**: Filterable by material (`PLA`, `PETG`, `ABS`, `TPU`, `ASA`), finish, and live stock status (`In Stock`, `Low Stock`, `Out of Stock`), with one-click **"Quote with Color"**.
+- **Printed Stock (Ready-to-Ship Storage)**: Public catalog of finished, in-stock prints with category filters, in-stock toggle, multi-color or photo previews, dimensions, selling price (`NT$`), live quantity badges, and one-click **Copy Order Inquiry** (while keeping internal manufacturing costs and storage bin locations private in Admin Studio).
 - **Spool Inventory Alerts**: Checks required filament weight (including AMS purge waste) against private spool balances and warns when a print exceeds remaining grams.
 - **Transparent Price Breakdown**: Computes material cost, AMS purge waste, electricity, machine wear/depreciation, setup fee, custom extra fees, failure-rate buffer, studio margin, and minimum order floor — with one-click **Copy Summary** (formatted for Line, Discord, email) and **Print / Save PDF**.
-- **Mobile-First & Bilingual**: Compact mobile header, bottom navigation bar, sticky live quote dock, card-based Admin tables, and built-in **English / Traditional Chinese (`繁體中文`)** toggle.
+- **Mobile-First & Bilingual**: Compact mobile header, 4-tab bottom navigation bar, sticky live quote dock, card-based Admin tables, and built-in **English / Traditional Chinese (`繁體中文`)** toggle.
 
 ### Password-Protected Admin Studio (Private D1 DB)
 - **Filaments & Spools**: Full CRUD with color picker, material/finish, private cost per kg, remaining grams progress bars, and quick `-50g` / `Refill` buttons.
+- **Printed Storage Inventory**: Manage finished ready-to-ship prints with selling price, private internal cost & profit margin, private shelf/bin location, stock quantity (`-1` / `+1` buttons), photo URL, and public visibility toggle.
 - **Printer & Pricing Rules**: Customize printer name, build volume (`X/Y/Z mm`), average wattage, electricity rate, machine hourly rate, setup fee, waste %, failure buffer %, profit margin %, minimum order price, AMS purge parameters, and public breakdown visibility.
 - **Provider-Controlled Print Parameters & Add-ons**: Create custom dropdown selectors (e.g., Nozzle Size `0.4mm / 0.2mm +extra`, Build Plate Texture, Packaging) and paid toggle add-ons (e.g., Top Surface Ironing) with fixed or percentage surcharges and print-time multipliers.
 - **Extra Fee Rules**: Configure automatic surcharges (always, supports enabled, AMS multicolor, large prints) or customer-selectable services (rush queue, sanding/finishing).
@@ -41,8 +45,8 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 ```text
 [Visitor Browser]
   ├─ Parses STL / 3MF / OBJ / ZIP locally (Three.js + JSZip — files never uploaded)
-  ├─ GET  /api/catalog            ──► Public filament swatches, stock status & selectable controls
-  │                                   (hides spool costs, remaining grams, margins & hidden fees)
+  ├─ GET  /api/catalog            ──► Public filament swatches, printed stock & selectable controls
+  │                                   (hides spool costs, remaining grams, margins, hidden fees & bin locations)
   ├─ POST /api/quote              ──► Sends geometry or slicer metrics; Worker calculates quote
   │                                   server-side using private D1 tables
   ├─ POST /api/makerworld/inspect ──► Parses MakerWorld URL & safely checks public metadata
@@ -133,6 +137,7 @@ Anyone can fork this repository and launch their own private-database instance i
 Open your live site, switch to **Admin Studio**, sign in with your `ADMIN_PASSWORD`, and update:
 - Your **printer specs** (model name, build volume, wattage, hourly rate, setup fee, margin, minimum order)
 - Your **personal filament catalog** (colors, finishes, real spool purchase costs, remaining grams, AMS slots)
+- Your **ready-to-ship printed stock** (prices, private costs, shelf locations, stock quantities)
 - Your **custom print controls & extra fee rules**
 
 ---
@@ -148,10 +153,11 @@ chroma-quote/
 │   └── defaultData.ts
 ├── src/                      # Public React + Vite + Three.js frontend (Vanilla CSS)
 │   ├── components/
-│   │   ├── Header.tsx        # Desktop header + mobile bottom navigation
-│   │   ├── Viewport3D.tsx    # Interactive Three.js studio preview & per-layer shader
+│   │   ├── Header.tsx        # Desktop header + 4-tab mobile bottom navigation
+│   │   ├── Viewport3D.tsx    # Interactive Three.js preview (per-component & per-layer shaders)
 │   │   ├── QuoteView.tsx     # 3D File / ZIP / MakerWorld quoting & breakdown
 │   │   ├── CatalogView.tsx   # Visual filament swatch library
+│   │   ├── PrintedStockView.tsx # Ready-to-ship printed storage & pricing catalog
 │   │   └── AdminView.tsx     # Private DB management studio
 │   ├── lib/
 │   │   ├── meshParser.ts     # STL, OBJ, 3MF (incl. Bambu slice_info.config), and ZIP parser
@@ -161,7 +167,7 @@ chroma-quote/
 │   └── styles/index.css      # Responsive studio design system & print stylesheet
 ├── worker/                   # Private Cloudflare Worker + D1 SQLite backend
 │   ├── wrangler.toml
-│   ├── migrations/           # 0001_init.sql, 0002_seed.sql, 0003_provider_controls.sql
+│   ├── migrations/           # 0001_init.sql .. 0004_printed_storage.sql
 │   └── src/index.ts
 ├── server/localApiPlugin.ts  # Local Node SQLite bridge for Vite dev server
 └── .github/workflows/        # Automated GitHub Pages deployment

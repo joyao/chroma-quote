@@ -1354,6 +1354,58 @@ textarea {
   padding-top: 6px;
 }
 
+/* Printed Storage & Ready-to-Ship Catalog */
+.printed-stock-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
+  gap: 16px;
+}
+
+.printed-card-media {
+  position: relative;
+  height: 146px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.printed-card-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.printed-card-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.printed-card-placeholder::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(24, 24, 27, 0.04) 0%, rgba(24, 24, 27, 0.28) 100%);
+  pointer-events: none;
+}
+
+.printed-price-pill {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 2;
+  padding: 5px 10px;
+  border-radius: var(--radius-full);
+  background: rgba(24, 24, 27, 0.9);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(6px);
+}
+
 /* Admin Studio */
 .admin-login-card {
   max-width: 440px;
@@ -1721,6 +1773,15 @@ textarea {
     gap: 10px;
   }
 
+  .printed-stock-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .printed-card-media {
+    height: 132px;
+  }
+
   .filament-swatch-hero {
     height: 82px;
     padding: 8px;
@@ -1919,7 +1980,7 @@ textarea {
   /* Mobile Fixed Bottom Tab Navigation */
   .mobile-bottom-nav {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     position: fixed;
     left: 0;
     right: 0;

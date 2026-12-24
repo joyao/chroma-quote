@@ -1,6 +1,7 @@
 import type {
   AdminExtraFee,
   AdminFilament,
+  AdminPrintedItem,
   AdminProviderControl,
   PricingConfig,
 } from './types';
@@ -408,3 +409,87 @@ export const DEFAULT_EXTRA_FEES: AdminExtraFee[] = [
     enabled: true,
   },
 ];
+
+export const DEFAULT_PRINTED_ITEMS: AdminPrintedItem[] = [
+  {
+    id: 'stock-fluted-planter',
+    name: 'Fluted Architectural Planter',
+    nameZh: '直紋建築感桌上花器',
+    description:
+      'Matte terracotta ribbed desk planter printed on Bambu Lab A1 at 0.20mm standard quality.',
+    descriptionZh:
+      '霧面赤陶橘直紋花器 / 筆筒，Bambu Lab A1 0.20mm 精細列印，底部平整無毛邊。',
+    category: 'Decor',
+    material: 'PLA',
+    colorHexes: ['#C75B39'],
+    dimensionsText: '82 × 82 × 86 mm',
+    priceTwd: 260,
+    costTwd: 95,
+    quantity: 3,
+    storageLocation: 'Shelf A-1',
+    imageUrl: '',
+    active: true,
+    notes: 'Ready to ship in bubble wrap',
+  },
+  {
+    id: 'stock-headphone-hook',
+    name: 'Under-Desk Headphone Mount',
+    nameZh: '桌邊耳機掛架（強化 PETG）',
+    description:
+      'Heavy-duty functional desk mount in Slate Grey PETG-HF for heat resistance and strength.',
+    descriptionZh:
+      '高速 PETG 岩灰強化列印，耐熱耐重不易變形，適合頭戴式耳機或背包懸掛。',
+    category: 'Functional',
+    material: 'PETG',
+    colorHexes: ['#59636E'],
+    dimensionsText: '96 × 42 × 58 mm',
+    priceTwd: 190,
+    costTwd: 68,
+    quantity: 4,
+    storageLocation: 'Shelf A-2',
+    imageUrl: '',
+    active: true,
+    notes: '4 walls, 25% gyroid infill',
+  },
+  {
+    id: 'stock-gridfinity-tray',
+    name: 'Modular 2×3 Desk Organizer',
+    nameZh: '模組化 2×3 桌上收納盒',
+    description:
+      'Two-tone Matte Charcoal & Ivory White organizer tray compatible with Gridfinity.',
+    descriptionZh:
+      '霧面炭黑＋象牙白雙色列印，相容 Gridfinity 規格，適合文具、SD 卡與小零件收納。',
+    category: 'Desk',
+    material: 'PLA',
+    colorHexes: ['#252629', '#EFECE6'],
+    dimensionsText: '126 × 84 × 42 mm',
+    priceTwd: 240,
+    costTwd: 88,
+    quantity: 2,
+    storageLocation: 'Bin B-1',
+    imageUrl: '',
+    active: true,
+    notes: 'Two-tone tray',
+  },
+  {
+    id: 'stock-ams-fidget-cube',
+    name: 'Tri-Color Studio Keycap Fidget',
+    nameZh: '三色層次療癒按鍵吊飾',
+    description:
+      'AMS multicolor tactile pocket fidget in Terracotta, Sage Green & Champagne Gold.',
+    descriptionZh:
+      '赤陶橘、抹茶綠與香檳金三色 AMS 成品，輕巧好按，附鑰匙圈孔位。',
+    category: 'Gadget',
+    material: 'PLA',
+    colorHexes: ['#C75B39', '#7A917E', '#D1B37A'],
+    dimensionsText: '38 × 38 × 28 mm',
+    priceTwd: 150,
+    costTwd: 46,
+    quantity: 1,
+    storageLocation: 'Bin C-3',
+    imageUrl: '',
+    active: true,
+    notes: 'Last piece in storage',
+  },
+];
+

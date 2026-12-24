@@ -22,6 +22,8 @@ import { TRANSLATIONS } from '../i18n/translations';
 interface Viewport3DProps {
   model: ParsedModel | null;
   selectedFilaments: Array<{ filament: PublicFilament; sharePercent: number }>;
+  componentFilaments?: Record<string, PublicFilament>;
+  colorByComponent?: boolean;
   scalePercent: number;
   printer: PrinterBuildVolume;
   fitsBuildPlate: boolean;
@@ -191,6 +193,8 @@ if (uBandCount > 1) {
 export const Viewport3D: React.FC<Viewport3DProps> = ({
   model,
   selectedFilaments,
+  componentFilaments,
+  colorByComponent = false,
   scalePercent,
   printer,
   fitsBuildPlate,
@@ -380,6 +384,27 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (!model) return;
 
     const primary = selectedFilaments[0]?.filament;
+    const scale = Math.max(0.1, scalePercent / 100);
+
+    if (colorByComponent && model.components && model.components.length > 1) {
+      for (const comp of model.components) {
+        const compFil = componentFilaments?.[comp.id] || primary;
+        const compGeom = comp.geometry.clone();
+        const compMat = buildMaterialForFilament(
+          compFil?.colorHex || '#c75b39',
+          compFil?.finish || 'Matte',
+          wireframe,
+          null
+        );
+        const compMesh = new THREE.Mesh(compGeom, compMat);
+        compMesh.scale.setScalar(scale);
+        compMesh.castShadow = true;
+        compMesh.receiveShadow = true;
+        meshGroup.add(compMesh);
+      }
+      return;
+    }
+
     const isMulticolor = selectedFilaments.length > 1;
     const geom = model.geometry.clone();
     const layerBands = isMulticolor
@@ -394,12 +419,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     );
 
     const mesh = new THREE.Mesh(geom, material);
-    const scale = Math.max(0.1, scalePercent / 100);
     mesh.scale.setScalar(scale);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     meshGroup.add(mesh);
-  }, [model, selectedFilaments, scalePercent, wireframe]);
+  }, [model, selectedFilaments, componentFilaments, colorByComponent, scalePercent, wireframe]);
 
   const focusCameraOnModel = () => {
     const camera = cameraRef.current;

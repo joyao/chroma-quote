@@ -8,12 +8,14 @@ import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
+  DEFAULT_PRINTED_ITEMS,
   DEFAULT_PROVIDER_CONTROLS,
 } from '../../shared/defaultData';
 import type {
   AdminDataResponse,
   AdminExtraFee,
   AdminFilament,
+  AdminPrintedItem,
   AdminProviderControl,
   MakerWorldInspectResponse,
   PricingConfig,
@@ -24,7 +26,7 @@ import type {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const TOKEN_STORAGE_KEY = 'chroma_quote_admin_token';
-const DEMO_STORE_KEY = 'chroma_quote_demo_fallback_v2';
+const DEMO_STORE_KEY = 'chroma_quote_demo_fallback_v3';
 
 export type ApiConnectionMode = 'live' | 'demo';
 
@@ -61,6 +63,8 @@ function loadDemoState(): AdminDataResponse {
           ...parsed,
           providerControls:
             parsed.providerControls || DEFAULT_PROVIDER_CONTROLS.map((c) => ({ ...c })),
+          printedItems:
+            parsed.printedItems || DEFAULT_PRINTED_ITEMS.map((p) => ({ ...p })),
         };
       }
     }
@@ -74,6 +78,10 @@ function loadDemoState(): AdminDataResponse {
     providerControls: DEFAULT_PROVIDER_CONTROLS.map((c) => ({
       ...c,
       options: c.options.map((o) => ({ ...o })),
+    })),
+    printedItems: DEFAULT_PRINTED_ITEMS.map((p) => ({
+      ...p,
+      colorHexes: [...p.colorHexes],
     })),
   };
 }
@@ -129,7 +137,8 @@ export async function fetchPublicCatalog(): Promise<{
         demo.filaments,
         demo.pricing,
         demo.extraFees,
-        demo.providerControls
+        demo.providerControls,
+        demo.printedItems
       ),
       mode: 'demo',
     };
@@ -367,4 +376,43 @@ export async function inspectMakerWorldLink(
     profiles: [],
   };
 }
+
+export async function upsertAdminPrintedItem(
+  item: AdminPrintedItem
+): Promise<AdminDataResponse> {
+  if (activeMode === 'live') {
+    return fetchJson<AdminDataResponse>('/api/admin/printed-items', {
+      method: 'POST',
+      headers: authHeader(),
+      body: JSON.stringify(item),
+    });
+  }
+  const demo = loadDemoState();
+  const id = item.id?.trim() || `stock-${Date.now().toString(36)}`;
+  const next: AdminPrintedItem = { ...item, id };
+  const idx = demo.printedItems.findIndex((p) => p.id === id);
+  if (idx >= 0) demo.printedItems[idx] = next;
+  else demo.printedItems.push(next);
+  saveDemoState(demo);
+  return demo;
+}
+
+export async function deleteAdminPrintedItem(
+  id: string
+): Promise<AdminDataResponse> {
+  if (activeMode === 'live') {
+    return fetchJson<AdminDataResponse>(
+      `/api/admin/printed-items/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: authHeader(),
+      }
+    );
+  }
+  const demo = loadDemoState();
+  demo.printedItems = demo.printedItems.filter((p) => p.id !== id);
+  saveDemoState(demo);
+  return demo;
+}
+
 

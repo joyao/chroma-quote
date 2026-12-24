@@ -11,11 +11,13 @@ import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
+  DEFAULT_PRINTED_ITEMS,
   DEFAULT_PROVIDER_CONTROLS,
 } from '../../shared/defaultData';
 import type {
   AdminExtraFee,
   AdminFilament,
+  AdminPrintedItem,
   AdminProviderControl,
   FinishType,
   MaterialType,
@@ -244,6 +246,53 @@ function mapProviderControlRow(row: ProviderControlRow): AdminProviderControl {
   };
 }
 
+interface PrintedItemRow {
+  id: string;
+  name: string;
+  name_zh: string;
+  description: string;
+  description_zh: string;
+  category: string;
+  material: string;
+  color_hexes_json: string;
+  dimensions_text: string;
+  price_twd: number;
+  cost_twd: number;
+  quantity: number;
+  storage_location: string;
+  image_url: string;
+  active: number;
+  notes: string;
+}
+
+function mapPrintedItemRow(row: PrintedItemRow): AdminPrintedItem {
+  let colorHexes: string[] = [];
+  try {
+    const parsed = JSON.parse(row.color_hexes_json || '[]');
+    if (Array.isArray(parsed)) colorHexes = parsed.map(String);
+  } catch {
+    colorHexes = [];
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    nameZh: row.name_zh,
+    description: row.description || '',
+    descriptionZh: row.description_zh || '',
+    category: row.category || 'Desk',
+    material: (row.material || 'PLA') as MaterialType,
+    colorHexes,
+    dimensionsText: row.dimensions_text || '',
+    priceTwd: Number(row.price_twd || 0),
+    costTwd: Number(row.cost_twd || 0),
+    quantity: Number(row.quantity || 0),
+    storageLocation: row.storage_location || '',
+    imageUrl: row.image_url || '',
+    active: Boolean(row.active),
+    notes: row.notes || '',
+  };
+}
+
 async function loadState(db: D1DatabaseLike) {
   const [filamentsRes, pricingRes, feesRes] = await Promise.all([
     db
@@ -262,8 +311,19 @@ async function loadState(db: D1DatabaseLike) {
       providerControls = controlsRes.results.map(mapProviderControlRow);
     }
   } catch {
-    // Table may not exist yet before 0003 migration is applied
     providerControls = DEFAULT_PROVIDER_CONTROLS;
+  }
+
+  let printedItems: AdminPrintedItem[] = DEFAULT_PRINTED_ITEMS;
+  try {
+    const printedRes = await db
+      .prepare('SELECT * FROM printed_items ORDER BY quantity DESC, name ASC')
+      .all<PrintedItemRow>();
+    if (printedRes.results && printedRes.results.length > 0) {
+      printedItems = printedRes.results.map(mapPrintedItemRow);
+    }
+  } catch {
+    printedItems = DEFAULT_PRINTED_ITEMS;
   }
 
   const filaments =
@@ -278,7 +338,7 @@ async function loadState(db: D1DatabaseLike) {
       ? feesRes.results.map(mapExtraFeeRow)
       : DEFAULT_EXTRA_FEES;
 
-  return { filaments, pricing, extraFees, providerControls };
+  return { filaments, pricing, extraFees, providerControls, printedItems };
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -367,9 +427,16 @@ export default {
       }
 
       if (path === '/api/catalog' && request.method === 'GET') {
-        const { filaments, pricing, extraFees, providerControls } = await loadState(env.DB);
+        const { filaments, pricing, extraFees, providerControls, printedItems } =
+          await loadState(env.DB);
         return jsonResponse(
-          buildPublicCatalog(filaments, pricing, extraFees, providerControls),
+          buildPublicCatalog(
+            filaments,
+            pricing,
+            extraFees,
+            providerControls,
+            printedItems
+          ),
           200,
           request,
           env
@@ -740,6 +807,67 @@ export default {
         if (path.startsWith('/api/admin/controls/') && request.method === 'DELETE') {
           const id = decodeURIComponent(path.replace('/api/admin/controls/', ''));
           await env.DB.prepare('DELETE FROM provider_controls WHERE id = ?').bind(id).run();
+          const state = await loadState(env.DB);
+          return jsonResponse(state, 200, request, env);
+        }
+
+        if (path === '/api/admin/printed-items' && request.method === 'POST') {
+          const item = (await request.json()) as AdminPrintedItem;
+          const id =
+            item.id?.trim() ||
+            `stock-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+
+          await env.DB.prepare(
+            `INSERT INTO printed_items (
+              id, name, name_zh, description, description_zh, category, material,
+              color_hexes_json, dimensions_text, price_twd, cost_twd, quantity,
+              storage_location, image_url, active, notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+              name=excluded.name,
+              name_zh=excluded.name_zh,
+              description=excluded.description,
+              description_zh=excluded.description_zh,
+              category=excluded.category,
+              material=excluded.material,
+              color_hexes_json=excluded.color_hexes_json,
+              dimensions_text=excluded.dimensions_text,
+              price_twd=excluded.price_twd,
+              cost_twd=excluded.cost_twd,
+              quantity=excluded.quantity,
+              storage_location=excluded.storage_location,
+              image_url=excluded.image_url,
+              active=excluded.active,
+              notes=excluded.notes,
+              updated_at=datetime('now')`
+          )
+            .bind(
+              id,
+              item.name,
+              item.nameZh || item.name,
+              item.description || '',
+              item.descriptionZh || '',
+              item.category || 'Desk',
+              item.material || 'PLA',
+              JSON.stringify(item.colorHexes || ['#C75B39']),
+              item.dimensionsText || '',
+              Number(item.priceTwd || 0),
+              Number(item.costTwd || 0),
+              Math.max(0, Math.round(Number(item.quantity || 0))),
+              item.storageLocation || '',
+              item.imageUrl || '',
+              item.active ? 1 : 0,
+              item.notes || ''
+            )
+            .run();
+
+          const state = await loadState(env.DB);
+          return jsonResponse(state, 200, request, env);
+        }
+
+        if (path.startsWith('/api/admin/printed-items/') && request.method === 'DELETE') {
+          const id = decodeURIComponent(path.replace('/api/admin/printed-items/', ''));
+          await env.DB.prepare('DELETE FROM printed_items WHERE id = ?').bind(id).run();
           const state = await loadState(env.DB);
           return jsonResponse(state, 200, request, env);
         }

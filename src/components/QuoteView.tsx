@@ -130,7 +130,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [infillPercent, setInfillPercent] = useState(15);
   const [wallLoops, setWallLoops] = useState(3);
   const [supports, setSupports] = useState<SupportLevel>('none');
-  const [multicolorMode, setMulticolorMode] = useState<'layer' | 'painted'>('layer');
+  const [multicolorMode, setMulticolorMode] = useState<'component' | 'layer' | 'painted'>('layer');
+  const [componentColorMap, setComponentColorMap] = useState<Record<string, string>>({});
   const [colorChanges, setColorChanges] = useState(18);
   const [selectedExtraFeeIds, setSelectedExtraFeeIds] = useState<string[]>([]);
   const [selectedControls, setSelectedControls] = useState<
@@ -246,6 +247,40 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     [catalog.filaments]
   );
 
+  const hasComponents = Boolean(model?.components && model.components.length > 1);
+  const isComponentColorMode = hasComponents && multicolorMode === 'component';
+
+  // Auto-initialize per-component filament assignments when a multi-component model is loaded
+  useEffect(() => {
+    if (!model?.components || model.components.length <= 1) {
+      setMulticolorMode((prev) => (prev === 'component' ? 'layer' : prev));
+      return;
+    }
+
+    const available = catalog.filaments.filter(
+      (f) => f.stockStatus !== 'out_of_stock'
+    );
+    const pool = available.length > 0 ? available : catalog.filaments;
+    if (pool.length === 0) return;
+
+    const primaryId = colors[0]?.filamentId || pool[0].id;
+    const paletteIds: string[] = [primaryId];
+    for (const f of pool) {
+      if (!paletteIds.includes(f.id)) {
+        paletteIds.push(f.id);
+      }
+      if (paletteIds.length >= 4) break;
+    }
+
+    const nextMap: Record<string, string> = {};
+    model.components.forEach((comp, idx) => {
+      nextMap[comp.id] = paletteIds[idx % paletteIds.length];
+    });
+    setComponentColorMap(nextMap);
+    setMulticolorMode('component');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model?.fileName, model?.components?.length]);
+
   const resolvedSelectedFilaments = useMemo(() => {
     const resolved: Array<{ filament: PublicFilament; sharePercent: number }> = [];
     for (const c of colors) {
@@ -257,6 +292,45 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }
     return resolved;
   }, [colors, filamentById, catalog.filaments]);
+
+  const resolvedComponentFilaments = useMemo(() => {
+    const map: Record<string, PublicFilament> = {};
+    if (!model?.components) return map;
+    const fallback = resolvedSelectedFilaments[0]?.filament || catalog.filaments[0];
+    for (const comp of model.components) {
+      const filId = componentColorMap[comp.id];
+      const fil = (filId ? filamentById.get(filId) : undefined) || fallback;
+      if (fil) map[comp.id] = fil;
+    }
+    return map;
+  }, [model?.components, componentColorMap, filamentById, resolvedSelectedFilaments, catalog.filaments]);
+
+  const effectiveFilamentsForQuote = useMemo(() => {
+    if (!isComponentColorMode || !model?.components || model.components.length <= 1) {
+      return resolvedSelectedFilaments;
+    }
+    const volByFilament = new Map<string, { filament: PublicFilament; vol: number }>();
+    let totalVol = 0;
+    for (const comp of model.components) {
+      const fil = resolvedComponentFilaments[comp.id];
+      if (!fil) continue;
+      const v = Math.max(0.1, comp.volumeCm3);
+      totalVol += v;
+      const prev = volByFilament.get(fil.id);
+      if (prev) {
+        prev.vol += v;
+      } else {
+        volByFilament.set(fil.id, { filament: fil, vol: v });
+      }
+    }
+    const entries = Array.from(volByFilament.values());
+    if (entries.length === 0) return resolvedSelectedFilaments;
+    const safeTotal = totalVol > 0 ? totalVol : entries.length;
+    return entries.map((e) => ({
+      filament: e.filament,
+      sharePercent: Math.max(1, Math.round((e.vol / safeTotal) * 100)),
+    }));
+  }, [isComponentColorMode, model?.components, resolvedComponentFilaments, resolvedSelectedFilaments]);
 
   const mwTotalPrintHours = Math.max(0.05, mwHours + mwMins / 60);
   const usingMakerWorldSpecs = Boolean(
@@ -280,16 +354,16 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
   // Auto-suggest reasonable AMS swap count when switching to multicolor or loading a new model
   useEffect(() => {
-    if (model && colors.length > 1) {
+    if (model && effectiveFilamentsForQuote.length > 1) {
       const scaledHeight = model.dimensionsMm.z * (scalePercent / 100);
       const layers = Math.max(10, Math.round(scaledHeight / layerHeightMm));
       const suggested = Math.max(
-        colors.length * 2,
-        Math.min(180, Math.round(layers * 0.14))
+        effectiveFilamentsForQuote.length * 2,
+        Math.min(180, Math.round(layers * 0.12))
       );
       setColorChanges(suggested);
     }
-  }, [model?.fileName, colors.length]);
+  }, [model?.fileName, effectiveFilamentsForQuote.length]);
 
   const inspectMakerWorldInput = async (rawInput: string) => {
     const trimmed = rawInput.trim();
@@ -423,14 +497,14 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           infillPercent,
           wallLoops,
           supports,
-          colors: resolvedSelectedFilaments.map((s) => ({
+          colors: effectiveFilamentsForQuote.map((s) => ({
             filamentId: s.filament.id,
             sharePercent: s.sharePercent,
           })),
           colorChanges:
-            resolvedSelectedFilaments.length > 1
+            effectiveFilamentsForQuote.length > 1
               ? multicolorMode === 'layer'
-                ? resolvedSelectedFilaments.length - 1
+                ? effectiveFilamentsForQuote.length - 1
                 : colorChanges
               : 0,
           selectedExtraFeeIds,
@@ -466,12 +540,30 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     infillPercent,
     wallLoops,
     supports,
-    resolvedSelectedFilaments,
+    effectiveFilamentsForQuote,
     multicolorMode,
     colorChanges,
     selectedExtraFeeIds,
     effectiveSelectedControls,
   ]);
+
+  const handleChangeComponentFilament = (componentId: string, filamentId: string) => {
+    setComponentColorMap((prev) => ({ ...prev, [componentId]: filamentId }));
+  };
+
+  const handleMatchAllComponents = () => {
+    if (!model?.components || model.components.length === 0) return;
+    const primaryId =
+      componentColorMap[model.components[0].id] ||
+      colors[0]?.filamentId ||
+      catalog.filaments[0]?.id;
+    if (!primaryId) return;
+    const next: Record<string, string> = {};
+    for (const comp of model.components) {
+      next[comp.id] = primaryId;
+    }
+    setComponentColorMap(next);
+  };
 
   const handleAddAmsColor = () => {
     if (colors.length >= 4) return;
@@ -942,6 +1034,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             <Viewport3D
               model={model}
               selectedFilaments={resolvedSelectedFilaments}
+              componentFilaments={resolvedComponentFilaments}
+              colorByComponent={isComponentColorMode}
               scalePercent={scalePercent}
               printer={catalog.printer}
               fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
@@ -1059,19 +1153,22 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 {locale === 'zh-TW' ? '快速預覽主色質感' : 'Quick Preview Primary Swatch'}
               </span>
             </span>
-            {resolvedSelectedFilaments[0] && (
+            {effectiveFilamentsForQuote[0] && (
               <span className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                {resolvedSelectedFilaments[0].filament.brand} ·{' '}
+                {effectiveFilamentsForQuote[0].filament.brand} ·{' '}
                 {locale === 'zh-TW'
-                  ? resolvedSelectedFilaments[0].filament.nameZh
-                  : resolvedSelectedFilaments[0].filament.name}{' '}
-                ({resolvedSelectedFilaments[0].filament.finish})
+                  ? effectiveFilamentsForQuote[0].filament.nameZh
+                  : effectiveFilamentsForQuote[0].filament.name}{' '}
+                ({effectiveFilamentsForQuote[0].filament.finish})
               </span>
             )}
           </div>
           <div className="quick-swatch-grid">
             {catalog.filaments.map((f) => {
-              const isSelected = colors[0]?.filamentId === f.id;
+              const primaryActiveId = isComponentColorMode && model?.components?.[0]
+                ? componentColorMap[model.components[0].id]
+                : colors[0]?.filamentId;
+              const isSelected = primaryActiveId === f.id;
               return (
                 <button
                   key={f.id}
@@ -1080,7 +1177,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   className={`quick-swatch-btn ${isSelected ? 'selected' : ''} ${
                     f.stockStatus === 'out_of_stock' ? 'out' : ''
                   }`}
-                  onClick={() => handleChangeSlotFilament(0, f.id)}
+                  onClick={() => {
+                    handleChangeSlotFilament(0, f.id);
+                    if (isComponentColorMode && model?.components?.[0]) {
+                      handleChangeComponentFilament(model.components[0].id, f.id);
+                    }
+                  }}
                 >
                   <span
                     className={`swatch-chip finish-${f.finish}`}
@@ -1108,31 +1210,55 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 <Palette size={15} />
                 <span>{t.sectionColors}</span>
               </span>
-              {colors.length < 4 && (
+              {isComponentColorMode ? (
                 <button
                   type="button"
-                  id="btn-add-ams-color"
+                  id="btn-match-all-components"
                   className="btn btn-secondary btn-sm"
-                  onClick={handleAddAmsColor}
+                  onClick={handleMatchAllComponents}
                 >
-                  <Plus size={13} />
-                  <span>{t.addColor}</span>
+                  <span>{t.componentMatchAll}</span>
                 </button>
+              ) : (
+                colors.length < 4 && (
+                  <button
+                    type="button"
+                    id="btn-add-ams-color"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleAddAmsColor}
+                  >
+                    <Plus size={13} />
+                    <span>{t.addColor}</span>
+                  </button>
+                )
               )}
             </div>
             <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--ink-muted)' }}>
-              {t.amsHint}
+              {isComponentColorMode ? t.componentColorHint : t.amsHint}
             </p>
 
-            {colors.length > 1 && (
+            {(hasComponents || colors.length > 1) && (
               <div className="field" style={{ marginBottom: 12 }}>
                 <span className="field-label">{t.multicolorModeLabel}</span>
                 <div className="segmented" role="group" aria-label={t.multicolorModeLabel}>
+                  {hasComponents && (
+                    <button
+                      type="button"
+                      id="btn-multicolor-component"
+                      className={`segmented-btn ${multicolorMode === 'component' ? 'active' : ''}`}
+                      onClick={() => setMulticolorMode('component')}
+                    >
+                      {t.multicolorModeComponent} ({model!.components!.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     id="btn-multicolor-layer"
                     className={`segmented-btn ${multicolorMode === 'layer' ? 'active' : ''}`}
-                    onClick={() => setMulticolorMode('layer')}
+                    onClick={() => {
+                      setMulticolorMode('layer');
+                      if (colors.length < 2) handleAddAmsColor();
+                    }}
                   >
                     {t.multicolorModeLayer}
                   </button>
@@ -1140,7 +1266,10 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                     type="button"
                     id="btn-multicolor-painted"
                     className={`segmented-btn ${multicolorMode === 'painted' ? 'active' : ''}`}
-                    onClick={() => setMulticolorMode('painted')}
+                    onClick={() => {
+                      setMulticolorMode('painted');
+                      if (colors.length < 2) handleAddAmsColor();
+                    }}
                   >
                     {t.multicolorModePainted}
                   </button>
@@ -1148,123 +1277,194 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               </div>
             )}
 
-            <div className="ams-slots-list">
-              {(() => {
-                const scaledZ = model
-                  ? model.dimensionsMm.z * (scalePercent / 100)
-                  : 0;
-                const totalLayers =
-                  scaledZ > 0 ? Math.max(1, Math.round(scaledZ / layerHeightMm)) : 0;
-                let accumShare = 0;
-                let prevEndLayer = 0;
+            {isComponentColorMode && model?.components ? (
+              <div className="ams-slots-list" id="component-color-list">
+                {(() => {
+                  const totalCompVol =
+                    model.components.reduce((sum, c) => sum + Math.max(0.1, c.volumeCm3), 0) || 1;
+                  return model.components.map((comp, idx) => {
+                    const fil =
+                      resolvedComponentFilaments[comp.id] || catalog.filaments[0];
+                    const volPct = Math.max(
+                      1,
+                      Math.round((Math.max(0.1, comp.volumeCm3) / totalCompVol) * 100)
+                    );
+                    return (
+                      <div key={comp.id} className="ams-slot-row">
+                        <span
+                          className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
+                          style={{
+                            backgroundColor: fil?.colorHex || '#888',
+                            width: 34,
+                            height: 34,
+                          }}
+                        />
 
-                return colors.map((slot, idx) => {
-                  const fil = filamentById.get(slot.filamentId) || catalog.filaments[0];
-                  const shareFrac = Math.max(1, slot.sharePercent) / totalShareSum;
-                  const startFrac = accumShare;
-                  const endFrac =
-                    idx === colors.length - 1
-                      ? 1
-                      : Math.min(1, accumShare + shareFrac);
-                  accumShare = endFrac;
+                        <div className="ams-slot-controls">
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: 'var(--ink-primary)',
+                            }}
+                          >
+                            <span>{comp.name}</span>
+                            <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                              {volPct}% · {comp.volumeCm3.toFixed(1)} cm³
+                            </span>
+                          </div>
+                          <select
+                            id={`select-component-color-${idx}`}
+                            aria-label={comp.name}
+                            className="select"
+                            value={fil?.id || ''}
+                            onChange={(e) =>
+                              handleChangeComponentFilament(comp.id, e.target.value)
+                            }
+                          >
+                            {catalog.filaments.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                [{f.material}] {f.brand} —{' '}
+                                {locale === 'zh-TW' ? f.nameZh : f.name} ({f.finish})
+                                {f.stockStatus === 'out_of_stock'
+                                  ? ` [${t.stockOut}]`
+                                  : f.stockStatus === 'low_stock'
+                                  ? ` [${t.stockLow}]`
+                                  : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
 
-                  const normalizedPct = Math.round(shareFrac * 100);
-                  const startMm = (startFrac * scaledZ).toFixed(1);
-                  const endMm = (endFrac * scaledZ).toFixed(1);
-                  const startLayer =
-                    totalLayers > 0
-                      ? Math.min(totalLayers, prevEndLayer + 1)
-                      : 0;
-                  const endLayer =
-                    totalLayers > 0
-                      ? idx === colors.length - 1
-                        ? totalLayers
-                        : Math.max(startLayer, Math.round(endFrac * totalLayers))
-                      : 0;
-                  prevEndLayer = endLayer;
+                        <span className="badge badge-neutral mono">#{idx + 1}</span>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+            ) : (
+              <div className="ams-slots-list">
+                {(() => {
+                  const scaledZ = model
+                    ? model.dimensionsMm.z * (scalePercent / 100)
+                    : 0;
+                  const totalLayers =
+                    scaledZ > 0 ? Math.max(1, Math.round(scaledZ / layerHeightMm)) : 0;
+                  let accumShare = 0;
+                  let prevEndLayer = 0;
 
-                  return (
-                    <div key={idx} className="ams-slot-row">
-                      <span
-                        className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
-                        style={{
-                          backgroundColor: fil?.colorHex || '#888',
-                          width: 34,
-                          height: 34,
-                        }}
-                      />
+                  return colors.map((slot, idx) => {
+                    const fil = filamentById.get(slot.filamentId) || catalog.filaments[0];
+                    const shareFrac = Math.max(1, slot.sharePercent) / totalShareSum;
+                    const startFrac = accumShare;
+                    const endFrac =
+                      idx === colors.length - 1
+                        ? 1
+                        : Math.min(1, accumShare + shareFrac);
+                    accumShare = endFrac;
 
-                      <div className="ams-slot-controls">
-                        <select
-                          aria-label={`${t.colorSlot} ${idx + 1}`}
-                          className="select"
-                          value={slot.filamentId}
-                          onChange={(e) => handleChangeSlotFilament(idx, e.target.value)}
-                        >
-                          {catalog.filaments.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              [{f.material}] {f.brand} —{' '}
-                              {locale === 'zh-TW' ? f.nameZh : f.name} ({f.finish})
-                              {f.stockStatus === 'out_of_stock'
-                                ? ` [${t.stockOut}]`
-                                : f.stockStatus === 'low_stock'
-                                ? ` [${t.stockLow}]`
-                                : ''}
-                            </option>
-                          ))}
-                        </select>
+                    const normalizedPct = Math.round(shareFrac * 100);
+                    const startMm = (startFrac * scaledZ).toFixed(1);
+                    const endMm = (endFrac * scaledZ).toFixed(1);
+                    const startLayer =
+                      totalLayers > 0
+                        ? Math.min(totalLayers, prevEndLayer + 1)
+                        : 0;
+                    const endLayer =
+                      totalLayers > 0
+                        ? idx === colors.length - 1
+                          ? totalLayers
+                          : Math.max(startLayer, Math.round(endFrac * totalLayers))
+                        : 0;
+                    prevEndLayer = endLayer;
 
-                        {colors.length > 1 && (
-                          <>
-                            <div className="ams-share-row">
-                              <span>
-                                {t.colorShare} {idx + 1}
-                              </span>
-                              <input
-                                type="range"
-                                min={5}
-                                max={90}
-                                value={slot.sharePercent}
-                                onChange={(e) =>
-                                  handleChangeSlotShare(idx, Number(e.target.value))
-                                }
-                              />
-                              <span className="mono" style={{ minWidth: 36, textAlign: 'right' }}>
-                                {normalizedPct}%
-                              </span>
-                            </div>
+                    return (
+                      <div key={idx} className="ams-slot-row">
+                        <span
+                          className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
+                          style={{
+                            backgroundColor: fil?.colorHex || '#888',
+                            width: 34,
+                            height: 34,
+                          }}
+                        />
 
-                            {totalLayers > 0 && multicolorMode === 'layer' && (
-                              <div
-                                className="mono"
-                                style={{ fontSize: 11, color: 'var(--ink-muted)' }}
-                              >
-                                Layer {startLayer}–{endLayer} · {startMm}–{endMm} mm
+                        <div className="ams-slot-controls">
+                          <select
+                            aria-label={`${t.colorSlot} ${idx + 1}`}
+                            className="select"
+                            value={slot.filamentId}
+                            onChange={(e) => handleChangeSlotFilament(idx, e.target.value)}
+                          >
+                            {catalog.filaments.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                [{f.material}] {f.brand} —{' '}
+                                {locale === 'zh-TW' ? f.nameZh : f.name} ({f.finish})
+                                {f.stockStatus === 'out_of_stock'
+                                  ? ` [${t.stockOut}]`
+                                  : f.stockStatus === 'low_stock'
+                                  ? ` [${t.stockLow}]`
+                                  : ''}
+                              </option>
+                            ))}
+                          </select>
+
+                          {colors.length > 1 && (
+                            <>
+                              <div className="ams-share-row">
+                                <span>
+                                  {t.colorShare} {idx + 1}
+                                </span>
+                                <input
+                                  type="range"
+                                  min={5}
+                                  max={90}
+                                  value={slot.sharePercent}
+                                  onChange={(e) =>
+                                    handleChangeSlotShare(idx, Number(e.target.value))
+                                  }
+                                />
+                                <span className="mono" style={{ minWidth: 36, textAlign: 'right' }}>
+                                  {normalizedPct}%
+                                </span>
                               </div>
-                            )}
-                          </>
+
+                              {totalLayers > 0 && multicolorMode === 'layer' && (
+                                <div
+                                  className="mono"
+                                  style={{ fontSize: 11, color: 'var(--ink-muted)' }}
+                                >
+                                  Layer {startLayer}–{endLayer} · {startMm}–{endMm} mm
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+
+                        {colors.length > 1 ? (
+                          <button
+                            type="button"
+                            className="btn btn-danger-ghost"
+                            aria-label="Remove color"
+                            onClick={() => handleRemoveAmsColor(idx)}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        ) : (
+                          <span className="badge badge-neutral">{t.primaryColor}</span>
                         )}
                       </div>
+                    );
+                  });
+                })()}
+              </div>
+            )}
 
-                      {colors.length > 1 ? (
-                        <button
-                          type="button"
-                          className="btn btn-danger-ghost"
-                          aria-label="Remove color"
-                          onClick={() => handleRemoveAmsColor(idx)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      ) : (
-                        <span className="badge badge-neutral">{t.primaryColor}</span>
-                      )}
-                    </div>
-                  );
-                });
-              })()}
-            </div>
-
-            {colors.length > 1 &&
+            {effectiveFilamentsForQuote.length > 1 &&
               (multicolorMode === 'layer' ? (
                 <div
                   className="field-label"
@@ -1276,7 +1476,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   }}
                 >
                   <span>{t.layerSplitHint}</span>
-                  <span className="mono">{colors.length - 1} swaps</span>
+                  <span className="mono">{effectiveFilamentsForQuote.length - 1} swaps</span>
                 </div>
               ) : (
                 <div className="field" style={{ marginTop: 12 }}>
@@ -1286,7 +1486,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   </div>
                   <input
                     type="range"
-                    min={colors.length - 1}
+                    min={effectiveFilamentsForQuote.length - 1}
                     max={300}
                     value={colorChanges}
                     style={{ accentColor: 'var(--accent)' }}

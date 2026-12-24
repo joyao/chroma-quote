@@ -28,6 +28,13 @@ export interface ZipArchiveContext {
   activePartId: string;
 }
 
+export interface ModelComponent {
+  id: string;
+  name: string;
+  geometry: THREE.BufferGeometry;
+  volumeCm3: number;
+}
+
 export interface ParsedModel {
   fileName: string;
   format: 'STL' | '3MF' | 'OBJ' | 'ZIP' | 'SAMPLE';
@@ -40,14 +47,105 @@ export interface ParsedModel {
     z: number;
   };
   triangleCount: number;
+  components?: ModelComponent[];
   slicerMetadata?: Slicer3mfMetadata;
   zipContext?: ZipArchiveContext;
+}
+
+interface RawComponentMesh {
+  id: string;
+  name: string;
+  positions: number[];
+}
+
+function buildComponentGeometry(
+  rawPositions: number[],
+  cx: number,
+  cy: number,
+  minZ: number
+): { geometry: THREE.BufferGeometry; volumeCm3: number } {
+  const triCount = Math.floor(rawPositions.length / 9);
+  const centered = new Float32Array(triCount * 9);
+  let signedVolumeMm3 = 0;
+  let cMinX = Infinity,
+    cMinY = Infinity,
+    cMinZ = Infinity;
+  let cMaxX = -Infinity,
+    cMaxY = -Infinity,
+    cMaxZ = -Infinity;
+
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 9;
+    const ax = rawPositions[base] - cx;
+    const ay = rawPositions[base + 1] - cy;
+    const az = rawPositions[base + 2] - minZ;
+
+    const bx = rawPositions[base + 3] - cx;
+    const by = rawPositions[base + 4] - cy;
+    const bz = rawPositions[base + 5] - minZ;
+
+    const cxp = rawPositions[base + 6] - cx;
+    const cyp = rawPositions[base + 7] - cy;
+    const czp = rawPositions[base + 8] - minZ;
+
+    for (const [px, py, pz] of [
+      [ax, ay, az],
+      [bx, by, bz],
+      [cxp, cyp, czp],
+    ]) {
+      if (px < cMinX) cMinX = px;
+      if (px > cMaxX) cMaxX = px;
+      if (py < cMinY) cMinY = py;
+      if (py > cMaxY) cMaxY = py;
+      if (pz < cMinZ) cMinZ = pz;
+      if (pz > cMaxZ) cMaxZ = pz;
+    }
+
+    const bxcX = by * czp - bz * cyp;
+    const bxcY = bz * cxp - bx * czp;
+    const bxcZ = bx * cyp - by * cxp;
+    signedVolumeMm3 += (ax * bxcX + ay * bxcY + az * bxcZ) / 6;
+
+    centered[base] = ax;
+    centered[base + 1] = az;
+    centered[base + 2] = -ay;
+
+    centered[base + 3] = bx;
+    centered[base + 4] = bz;
+    centered[base + 5] = -by;
+
+    centered[base + 6] = cxp;
+    centered[base + 7] = czp;
+    centered[base + 8] = -cyp;
+  }
+
+  let volCm3 = Math.abs(signedVolumeMm3) / 1000;
+  const bboxVolCm3 =
+    (Math.max(0.1, cMaxX - cMinX) *
+      Math.max(0.1, cMaxY - cMinY) *
+      Math.max(0.1, cMaxZ - cMinZ)) /
+    1000;
+  if (!Number.isFinite(volCm3) || volCm3 < bboxVolCm3 * 0.005) {
+    volCm3 = Math.max(0.1, bboxVolCm3 * 0.25);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(centered, 3));
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  return {
+    geometry,
+    volumeCm3: Math.round(volCm3 * 100) / 100,
+  };
 }
 
 function finalizeGeometry(
   positions: Float32Array,
   fileName: string,
-  format: ParsedModel['format']
+  format: ParsedModel['format'],
+  rawComponents?: RawComponentMesh[]
 ): ParsedModel {
   const triCount = Math.floor(positions.length / 9);
   if (triCount === 0) {
@@ -151,6 +249,20 @@ function finalizeGeometry(
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
 
+  let components: ModelComponent[] | undefined;
+  const nonEmptyRaw = (rawComponents || []).filter((c) => c.positions.length >= 9);
+  if (nonEmptyRaw.length > 1) {
+    components = nonEmptyRaw.map((raw, idx) => {
+      const built = buildComponentGeometry(raw.positions, cx, cy, minZ);
+      return {
+        id: raw.id || `comp-${idx + 1}`,
+        name: raw.name || `Part ${idx + 1}`,
+        geometry: built.geometry,
+        volumeCm3: built.volumeCm3,
+      };
+    });
+  }
+
   return {
     fileName,
     format,
@@ -163,6 +275,7 @@ function finalizeGeometry(
       z: Math.round(dimZ * 10) / 10,
     },
     triangleCount: triCount,
+    ...(components ? { components } : {}),
   };
 }
 
@@ -219,13 +332,27 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
 function parseObjText(text: string, fileName: string): ParsedModel {
   const vertices: number[] = [];
   const positions: number[] = [];
+  const groups = new Map<string, number[]>();
+  let currentGroupName = 'Part 1';
+
+  const pushToGroup = (name: string, coords: number[]) => {
+    let arr = groups.get(name);
+    if (!arr) {
+      arr = [];
+      groups.set(name, arr);
+    }
+    arr.push(...coords);
+  };
 
   const lines = text.split(/\r?\n/);
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
 
-    if (line.startsWith('v ')) {
+    if (line.startsWith('o ') || line.startsWith('g ')) {
+      const label = line.slice(2).trim();
+      if (label) currentGroupName = label;
+    } else if (line.startsWith('v ')) {
       const parts = line.split(/\s+/);
       if (parts.length >= 4) {
         vertices.push(
@@ -253,7 +380,7 @@ function parseObjText(text: string, fileName: string): ParsedModel {
         const i0 = indices[0] * 3;
         const i1 = indices[i] * 3;
         const i2 = indices[i + 1] * 3;
-        positions.push(
+        const tri = [
           vertices[i0],
           vertices[i0 + 1],
           vertices[i0 + 2],
@@ -262,13 +389,28 @@ function parseObjText(text: string, fileName: string): ParsedModel {
           vertices[i1 + 2],
           vertices[i2],
           vertices[i2 + 1],
-          vertices[i2 + 2]
-        );
+          vertices[i2 + 2],
+        ];
+        positions.push(...tri);
+        pushToGroup(currentGroupName, tri);
       }
     }
   }
 
-  return finalizeGeometry(new Float32Array(positions), fileName, 'OBJ');
+  const rawComponents: RawComponentMesh[] = Array.from(groups.entries())
+    .filter(([, coords]) => coords.length >= 9)
+    .map(([name, coords], idx) => ({
+      id: `obj-${idx + 1}`,
+      name,
+      positions: coords,
+    }));
+
+  return finalizeGeometry(
+    new Float32Array(positions),
+    fileName,
+    'OBJ',
+    rawComponents
+  );
 }
 
 function parse3mfTransform(attr: string | null): THREE.Matrix4 {
@@ -327,6 +469,7 @@ async function parse3mfBuffer(
   };
 
   interface MeshObj {
+    name?: string;
     vertices: number[];
     triangles: number[];
     components: Array<{ objectId: string; transform: THREE.Matrix4 }>;
@@ -353,6 +496,10 @@ async function parse3mfBuffer(
       const objEl = objectEls[i];
       const id = objEl.getAttribute('id');
       if (!id) continue;
+      const objName =
+        objEl.getAttribute('name')?.trim() ||
+        objEl.getAttribute('partnumber')?.trim() ||
+        undefined;
 
       const verts: number[] = [];
       const tris: number[] = [];
@@ -392,7 +539,7 @@ async function parse3mfBuffer(
         }
       }
 
-      objMap.set(id, { vertices: verts, triangles: tris, components });
+      objMap.set(id, { name: objName, vertices: verts, triangles: tris, components });
     }
     objectsByFile.set(modelPath, objMap);
 
@@ -415,6 +562,7 @@ async function parse3mfBuffer(
   }
 
   const allPositions: number[] = [];
+  const rawComponents: RawComponentMesh[] = [];
   const tempVec = new THREE.Vector3();
 
   const emitObject = (
@@ -422,6 +570,7 @@ async function parse3mfBuffer(
     objId: string,
     parentMat: THREE.Matrix4,
     unitScale: number,
+    parentLabel?: string,
     depth = 0
   ) => {
     if (depth > 8) return;
@@ -437,7 +586,10 @@ async function parse3mfBuffer(
     }
     if (!obj) return;
 
+    const resolvedName = obj.name || parentLabel;
+
     if (obj.triangles.length > 0 && obj.vertices.length > 0) {
+      const partPositions: number[] = [];
       for (let i = 0; i < obj.triangles.length; i += 3) {
         const i0 = obj.triangles[i] * 3;
         const i1 = obj.triangles[i + 1] * 3;
@@ -451,13 +603,29 @@ async function parse3mfBuffer(
           );
           tempVec.applyMatrix4(parentMat);
           allPositions.push(tempVec.x, tempVec.y, tempVec.z);
+          partPositions.push(tempVec.x, tempVec.y, tempVec.z);
         }
+      }
+      if (partPositions.length >= 9) {
+        const idx = rawComponents.length + 1;
+        rawComponents.push({
+          id: `3mf-${idx}`,
+          name: resolvedName || `Component ${idx}`,
+          positions: partPositions,
+        });
       }
     }
 
     for (const comp of obj.components) {
       const nextMat = parentMat.clone().multiply(comp.transform);
-      emitObject(fileKey, comp.objectId, nextMat, unitScale, depth + 1);
+      emitObject(
+        fileKey,
+        comp.objectId,
+        nextMat,
+        unitScale,
+        resolvedName,
+        depth + 1
+      );
     }
   };
 
@@ -615,7 +783,8 @@ async function extractBambu3mfMetadata(
   const parsedModel = finalizeGeometry(
     new Float32Array(allPositions),
     fileName,
-    '3MF'
+    '3MF',
+    rawComponents
   );
   const slicerMetadata = await extractBambu3mfMetadata(zip, domParser);
   if (slicerMetadata) {
@@ -682,17 +851,41 @@ function combineModelsOnPlate(
   }
 
   const mergedPositions = new Float32Array(totalFloats);
+  const components: ModelComponent[] = [];
   let writeIdx = 0;
 
-  for (const p of placed) {
+  for (let pIdx = 0; pIdx < placed.length; pIdx++) {
+    const p = placed[pIdx];
     const posAttr = p.model.geometry.getAttribute('position');
     const dx = p.offsetX - shiftX;
     const dz = p.offsetZ - shiftZ;
+
+    const partPositions = new Float32Array(posAttr.count * 3);
     for (let i = 0; i < posAttr.count; i++) {
-      mergedPositions[writeIdx++] = posAttr.getX(i) + dx;
-      mergedPositions[writeIdx++] = posAttr.getY(i);
-      mergedPositions[writeIdx++] = posAttr.getZ(i) + dz;
+      const sx = posAttr.getX(i) + dx;
+      const sy = posAttr.getY(i);
+      const sz = posAttr.getZ(i) + dz;
+      mergedPositions[writeIdx++] = sx;
+      mergedPositions[writeIdx++] = sy;
+      mergedPositions[writeIdx++] = sz;
+      partPositions[i * 3] = sx;
+      partPositions[i * 3 + 1] = sy;
+      partPositions[i * 3 + 2] = sz;
     }
+
+    const partGeom = new THREE.BufferGeometry();
+    partGeom.setAttribute('position', new THREE.BufferAttribute(partPositions, 3));
+    partGeom.computeVertexNormals();
+    partGeom.computeBoundingBox();
+    partGeom.computeBoundingSphere();
+
+    const cleanName = p.model.fileName.replace(/\.(stl|3mf|obj)$/i, '');
+    components.push({
+      id: `zip-part-${pIdx + 1}`,
+      name: cleanName || `Part ${pIdx + 1}`,
+      geometry: partGeom,
+      volumeCm3: p.model.volumeCm3,
+    });
   }
 
   const geometry = new THREE.BufferGeometry();
@@ -713,6 +906,7 @@ function combineModelsOnPlate(
       z: Math.round(maxZHeight * 10) / 10,
     },
     triangleCount: totalTriangles,
+    ...(components.length > 1 ? { components } : {}),
   };
 }
 
@@ -859,7 +1053,7 @@ export function createSampleModel(
   kind: 'planter' | 'bracket'
 ): ParsedModel {
   if (kind === 'planter') {
-    // Fluted architectural desk planter (~78 x 78 x 86 mm)
+    // Fluted architectural desk planter (~78 x 78 x 86 mm) with 2 distinct components
     const radialSegs = 64;
     const heightSegs = 28;
     const height = 86;
@@ -880,12 +1074,17 @@ export function createSampleModel(
     };
 
     const positions: number[] = [];
+    const outerShellPositions: number[] = [];
+    const innerLinerPositions: number[] = [];
+
     const pushTri = (
+      target: number[],
       a: [number, number, number],
       b: [number, number, number],
       c: [number, number, number]
     ) => {
       positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      target.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
     };
 
     const outerRings: Array<Array<[number, number, number]>> = [];
@@ -898,61 +1097,75 @@ export function createSampleModel(
       }
     }
 
-    // Outer wall
+    // Component 1: Outer fluted wall + bottom cap
     for (let h = 0; h < heightSegs; h++) {
       const r0 = outerRings[h];
       const r1 = outerRings[h + 1];
       for (let i = 0; i < radialSegs; i++) {
         const next = (i + 1) % radialSegs;
-        pushTri(r0[i], r0[next], r1[next]);
-        pushTri(r0[i], r1[next], r1[i]);
+        pushTri(outerShellPositions, r0[i], r0[next], r1[next]);
+        pushTri(outerShellPositions, r0[i], r1[next], r1[i]);
       }
     }
 
-    // Bottom cap
     const bottomCenter: [number, number, number] = [0, 0, 0];
     for (let i = 0; i < radialSegs; i++) {
       const next = (i + 1) % radialSegs;
-      pushTri(bottomCenter, outerRings[0][next], outerRings[0][i]);
+      pushTri(outerShellPositions, bottomCenter, outerRings[0][next], outerRings[0][i]);
     }
 
-    // Inner wall
+    // Component 2: Inner liner wall + floor + top rim
     for (let h = 0; h < innerRings.length - 1; h++) {
       const r0 = innerRings[h];
       const r1 = innerRings[h + 1];
       for (let i = 0; i < radialSegs; i++) {
         const next = (i + 1) % radialSegs;
-        pushTri(r0[i], r1[next], r0[next]);
-        pushTri(r0[i], r1[i], r1[next]);
+        pushTri(innerLinerPositions, r0[i], r1[next], r0[next]);
+        pushTri(innerLinerPositions, r0[i], r1[i], r1[next]);
       }
     }
 
-    // Inner floor
     const innerFloorCenter: [number, number, number] = [0, 0, innerRings[0][0][2]];
     for (let i = 0; i < radialSegs; i++) {
       const next = (i + 1) % radialSegs;
-      pushTri(innerFloorCenter, innerRings[0][i], innerRings[0][next]);
+      pushTri(innerLinerPositions, innerFloorCenter, innerRings[0][i], innerRings[0][next]);
     }
 
-    // Top rim connecting outer top ring and inner top ring
     const outerTop = outerRings[outerRings.length - 1];
     const innerTop = innerRings[innerRings.length - 1];
     for (let i = 0; i < radialSegs; i++) {
       const next = (i + 1) % radialSegs;
-      pushTri(outerTop[i], outerTop[next], innerTop[next]);
-      pushTri(outerTop[i], innerTop[next], innerTop[i]);
+      pushTri(innerLinerPositions, outerTop[i], outerTop[next], innerTop[next]);
+      pushTri(innerLinerPositions, outerTop[i], innerTop[next], innerTop[i]);
     }
 
     return finalizeGeometry(
       new Float32Array(positions),
-      'studio-fluted-planter.stl',
-      'SAMPLE'
+      'studio-fluted-planter.3mf',
+      'SAMPLE',
+      [
+        {
+          id: 'planter-shell',
+          name: 'Outer Fluted Shell',
+          positions: outerShellPositions,
+        },
+        {
+          id: 'planter-liner',
+          name: 'Inner Liner & Rim',
+          positions: innerLinerPositions,
+        },
+      ]
     );
   }
 
-  // Mechanical L-Bracket / Headphone Desk Mount (~96 x 42 x 58 mm)
+  // Mechanical L-Bracket / Headphone Desk Mount (~96 x 42 x 58 mm) with 3 distinct components
   const positions: number[] = [];
+  const basePlatePos: number[] = [];
+  const spineHookPos: number[] = [];
+  const ribsPos: number[] = [];
+
   const addBox = (
+    target: number[],
     x0: number,
     y0: number,
     z0: number,
@@ -986,22 +1199,27 @@ export function createSampleModel(
     ];
     for (const [a, b, c] of faces) {
       positions.push(...p[a], ...p[b], ...p[c]);
+      target.push(...p[a], ...p[b], ...p[c]);
     }
   };
 
-  // Base plate
-  addBox(0, 0, 0, 96, 42, 10);
-  // Vertical spine
-  addBox(0, 0, 10, 12, 42, 58);
-  // Top lip hook
-  addBox(12, 0, 48, 52, 42, 58);
-  // Side reinforcing gusset ribs
-  addBox(12, 0, 10, 44, 6, 30);
-  addBox(12, 36, 10, 44, 42, 30);
+  // Component 1: Base plate
+  addBox(basePlatePos, 0, 0, 0, 96, 42, 10);
+  // Component 2: Vertical spine & top hook
+  addBox(spineHookPos, 0, 0, 10, 12, 42, 58);
+  addBox(spineHookPos, 12, 0, 48, 52, 42, 58);
+  // Component 3: Side reinforcing gusset ribs
+  addBox(ribsPos, 12, 0, 10, 44, 6, 30);
+  addBox(ribsPos, 12, 36, 10, 44, 42, 30);
 
   return finalizeGeometry(
     new Float32Array(positions),
-    'desk-mount-bracket.stl',
-    'SAMPLE'
+    'desk-mount-bracket.3mf',
+    'SAMPLE',
+    [
+      { id: 'bracket-base', name: 'Base Plate', positions: basePlatePos },
+      { id: 'bracket-spine', name: 'Vertical Spine & Hook', positions: spineHookPos },
+      { id: 'bracket-ribs', name: 'Reinforcing Ribs', positions: ribsPos },
+    ]
   );
 }

@@ -4,6 +4,7 @@ import {
   Database,
   Globe,
   Layers,
+  Package,
   Palette,
   ShieldCheck,
 } from 'lucide-react';
@@ -11,7 +12,7 @@ import type { ApiConnectionMode } from '../lib/api';
 import type { Locale } from '../i18n/translations';
 import { TRANSLATIONS } from '../i18n/translations';
 
-export type ActiveView = 'quote' | 'catalog' | 'admin';
+export type ActiveView = 'quote' | 'catalog' | 'stock' | 'admin';
 
 interface HeaderProps {
   activeView: ActiveView;
@@ -73,6 +74,15 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
             <button
               type="button"
+              id="nav-tab-stock"
+              className={`nav-tab ${activeView === 'stock' ? 'active' : ''}`}
+              onClick={() => onChangeView('stock')}
+            >
+              <Package size={15} />
+              <span>{t.navStock}</span>
+            </button>
+            <button
+              type="button"
               id="nav-tab-admin"
               className={`nav-tab ${activeView === 'admin' ? 'active' : ''}`}
               onClick={() => onChangeView('admin')}
@@ -111,7 +121,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       </header>
 
-      {/* Thumb-friendly Bottom Tab Bar on Mobile */}
+      {/* Thumb-friendly 4-tab Bottom Navigation on Mobile */}
       <nav className="mobile-bottom-nav no-print" aria-label="Mobile navigation">
         <button
           type="button"
@@ -119,8 +129,8 @@ export const Header: React.FC<HeaderProps> = ({
           className={`mobile-nav-item ${activeView === 'quote' ? 'active' : ''}`}
           onClick={() => onChangeView('quote')}
         >
-          <Calculator size={19} />
-          <span>{t.navQuote}</span>
+          <Calculator size={18} />
+          <span>{t.navQuoteShort}</span>
         </button>
         <button
           type="button"
@@ -128,8 +138,17 @@ export const Header: React.FC<HeaderProps> = ({
           className={`mobile-nav-item ${activeView === 'catalog' ? 'active' : ''}`}
           onClick={() => onChangeView('catalog')}
         >
-          <Palette size={19} />
-          <span>{t.navCatalog}</span>
+          <Palette size={18} />
+          <span>{t.navCatalogShort}</span>
+        </button>
+        <button
+          type="button"
+          id="mobile-nav-stock"
+          className={`mobile-nav-item ${activeView === 'stock' ? 'active' : ''}`}
+          onClick={() => onChangeView('stock')}
+        >
+          <Package size={18} />
+          <span>{t.navStockShort}</span>
         </button>
         <button
           type="button"
@@ -137,8 +156,8 @@ export const Header: React.FC<HeaderProps> = ({
           className={`mobile-nav-item ${activeView === 'admin' ? 'active' : ''}`}
           onClick={() => onChangeView('admin')}
         >
-          <ShieldCheck size={19} />
-          <span>{t.navAdmin}</span>
+          <ShieldCheck size={18} />
+          <span>{t.navAdminShort}</span>
         </button>
       </nav>
     </>

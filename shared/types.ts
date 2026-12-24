@@ -146,11 +146,34 @@ export interface PricingConfig {
   currency: 'TWD';
 }
 
+export interface PublicPrintedItem {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  category: string;
+  material: MaterialType;
+  colorHexes: string[];
+  dimensionsText: string;
+  priceTwd: number;
+  quantity: number;
+  imageUrl?: string;
+  active: boolean;
+}
+
+export interface AdminPrintedItem extends PublicPrintedItem {
+  costTwd: number;
+  storageLocation: string;
+  notes: string;
+}
+
 export interface PublicCatalogResponse {
   printer: PrinterBuildVolume;
   filaments: PublicFilament[];
   selectableFees: PublicExtraFee[];
   providerControls: PublicProviderControl[];
+  printedItems: PublicPrintedItem[];
   showDetailedBreakdown: boolean;
   currency: 'TWD';
 }
@@ -271,4 +294,5 @@ export interface AdminDataResponse {
   pricing: PricingConfig;
   extraFees: AdminExtraFee[];
   providerControls: AdminProviderControl[];
+  printedItems: AdminPrintedItem[];
 }

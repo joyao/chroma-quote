@@ -14,6 +14,7 @@ import type {
   AdminDataResponse,
   AdminExtraFee,
   AdminFilament,
+  AdminPrintedItem,
   AdminProviderControl,
   ExtraFeeMode,
   ExtraFeeTrigger,
@@ -27,6 +28,7 @@ import {
   adminLogin,
   deleteAdminExtraFee,
   deleteAdminFilament,
+  deleteAdminPrintedItem,
   deleteAdminProviderControl,
   fetchAdminData,
   getStoredAdminToken,
@@ -34,6 +36,7 @@ import {
   setStoredAdminToken,
   upsertAdminExtraFee,
   upsertAdminFilament,
+  upsertAdminPrintedItem,
   upsertAdminProviderControl,
 } from '../lib/api';
 import type { Locale } from '../i18n/translations';
@@ -44,7 +47,7 @@ interface AdminViewProps {
   onDataUpdated: () => Promise<void>;
 }
 
-type AdminTab = 'filaments' | 'pricing' | 'controls' | 'fees';
+type AdminTab = 'filaments' | 'stock' | 'pricing' | 'controls' | 'fees';
 
 const EMPTY_FILAMENT: AdminFilament = {
   id: '',
@@ -63,6 +66,25 @@ const EMPTY_FILAMENT: AdminFilament = {
   active: true,
   amsSlot: null,
   tags: [],
+  notes: '',
+};
+
+const EMPTY_PRINTED_ITEM: AdminPrintedItem = {
+  id: '',
+  name: '',
+  nameZh: '',
+  category: 'Desk',
+  material: 'PLA',
+  colorHexes: ['#C75B39', '#232326'],
+  dimensionsText: '100 × 80 × 60 mm',
+  priceTwd: 280,
+  costTwd: 70,
+  quantity: 1,
+  storageLocation: 'Shelf A-1',
+  imageUrl: '',
+  description: '',
+  descriptionZh: '',
+  active: true,
   notes: '',
 };
 
@@ -127,6 +149,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
 
   const [editingFilament, setEditingFilament] = useState<AdminFilament | null>(null);
+  const [editingPrinted, setEditingPrinted] = useState<AdminPrintedItem | null>(null);
   const [editingFee, setEditingFee] = useState<AdminExtraFee | null>(null);
   const [editingControl, setEditingControl] = useState<AdminProviderControl | null>(null);
   const [pricingDraft, setPricingDraft] = useState<PricingConfig | null>(null);
@@ -212,6 +235,66 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setLoading(true);
     try {
       const next = await deleteAdminFilament(id);
+      setAdminData(next);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSavePrintedItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPrinted || !editingPrinted.name.trim()) return;
+    setLoading(true);
+    try {
+      const next = await upsertAdminPrintedItem(editingPrinted);
+      setAdminData(next);
+      setEditingPrinted(null);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleQuickAdjustPrintedQty = async (
+    item: AdminPrintedItem,
+    delta: number
+  ) => {
+    setLoading(true);
+    try {
+      const next = await upsertAdminPrintedItem({
+        ...item,
+        quantity: Math.max(0, item.quantity + delta),
+      });
+      setAdminData(next);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTogglePrintedActive = async (item: AdminPrintedItem) => {
+    setLoading(true);
+    try {
+      const next = await upsertAdminPrintedItem({
+        ...item,
+        active: !item.active,
+      });
+      setAdminData(next);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeletePrintedItem = async (id: string) => {
+    setLoading(true);
+    try {
+      const next = await deleteAdminPrintedItem(id);
       setAdminData(next);
       await onDataUpdated();
       showToast(t.savedToast);
@@ -462,6 +545,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
           onClick={() => setActiveTab('filaments')}
         >
           {t.tabFilaments} ({adminData?.filaments.length ?? 0})
+        </button>
+        <button
+          type="button"
+          id="admin-tab-stock"
+          className={`admin-tab ${activeTab === 'stock' ? 'active' : ''}`}
+          onClick={() => setActiveTab('stock')}
+        >
+          {t.tabPrintedStock} ({adminData?.printedItems?.length ?? 0})
         </button>
         <button
           type="button"
@@ -1752,6 +1843,370 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     </td>
                   </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: Printed Storage & Ready-to-Ship Inventory */}
+      {activeTab === 'stock' && adminData && (
+        <div className="surface-card card-section">
+          <div className="section-heading">
+            <span>{t.tabPrintedStock}</span>
+            <button
+              type="button"
+              id="btn-add-printed-item"
+              className="btn btn-primary btn-sm"
+              onClick={() => setEditingPrinted({ ...EMPTY_PRINTED_ITEM, colorHexes: ['#C75B39', '#232326'] })}
+            >
+              <Plus size={14} />
+              <span>{t.addPrintedBtn}</span>
+            </button>
+          </div>
+
+          {editingPrinted && (
+            <form className="editor-panel" onSubmit={handleSavePrintedItem}>
+              <div className="form-grid-3" style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label className="field-label">Name (EN)</label>
+                  <input
+                    className="input"
+                    required
+                    value={editingPrinted.name}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, name: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">品名 (繁體中文)</label>
+                  <input
+                    className="input"
+                    required
+                    value={editingPrinted.nameZh}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, nameZh: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">Category</label>
+                  <input
+                    className="input"
+                    required
+                    placeholder="Desk, Home, Tech..."
+                    value={editingPrinted.category}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, category: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Material</label>
+                  <select
+                    className="select"
+                    value={editingPrinted.material}
+                    onChange={(e) =>
+                      setEditingPrinted({
+                        ...editingPrinted,
+                        material: e.target.value as MaterialType,
+                      })
+                    }
+                  >
+                    {(['PLA', 'PETG', 'ABS', 'TPU', 'ASA'] as MaterialType[]).map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Dimensions</label>
+                  <input
+                    className="input mono"
+                    placeholder="110 × 90 × 125 mm"
+                    value={editingPrinted.dimensionsText}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, dimensionsText: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Colors (comma hexes)</label>
+                  <input
+                    className="input mono"
+                    placeholder="#C75B39, #232326"
+                    value={editingPrinted.colorHexes.join(', ')}
+                    onChange={(e) =>
+                      setEditingPrinted({
+                        ...editingPrinted,
+                        colorHexes: e.target.value
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Selling Price (NT$)</label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    required
+                    value={editingPrinted.priceTwd}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, priceTwd: Number(e.target.value) })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Internal Cost (NT$, Private)</label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    value={editingPrinted.costTwd}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, costTwd: Number(e.target.value) })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Stock Qty (pcs)</label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    value={editingPrinted.quantity}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, quantity: Number(e.target.value) })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Storage Bin / Shelf (Private)</label>
+                  <input
+                    className="input mono"
+                    placeholder="Shelf A-2"
+                    value={editingPrinted.storageLocation}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, storageLocation: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Photo URL (optional)</label>
+                  <input
+                    className="input"
+                    type="url"
+                    placeholder="https://..."
+                    value={editingPrinted.imageUrl}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, imageUrl: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Private Notes</label>
+                  <input
+                    className="input"
+                    placeholder="Batch / print profile note"
+                    value={editingPrinted.notes}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, notes: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="form-grid-2" style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label className="field-label">Description (EN)</label>
+                  <input
+                    className="input"
+                    value={editingPrinted.description}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, description: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">公開說明 (繁體中文)</label>
+                  <input
+                    className="input"
+                    value={editingPrinted.descriptionZh}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, descriptionZh: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={editingPrinted.active}
+                    onChange={(e) =>
+                      setEditingPrinted({ ...editingPrinted, active: e.target.checked })
+                    }
+                  />
+                  <span>Visible on public Printed Stock page</span>
+                </label>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setEditingPrinted(null)}
+                  >
+                    {t.cancelBtn}
+                  </button>
+                  <button type="submit" className="btn btn-dark btn-sm" disabled={loading}>
+                    <Save size={14} />
+                    <span>{t.saveChanges}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          <div className="admin-table-wrap">
+            <table className="admin-table">
+              <thead>
+                <tr>
+                  <th>Printed Item</th>
+                  <th>Price / Cost (Private)</th>
+                  <th>Storage Bin</th>
+                  <th>Stock Qty</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(adminData.printedItems || []).map((item) => {
+                  const profit = item.priceTwd - item.costTwd;
+                  return (
+                    <tr key={item.id}>
+                      <td data-label="Item" className="cell-primary">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <div style={{ display: 'flex', gap: 2 }}>
+                            {(item.colorHexes.length > 0 ? item.colorHexes : ['#C75B39']).slice(0, 3).map((hex, idx) => (
+                              <span
+                                key={idx}
+                                style={{
+                                  width: 14,
+                                  height: 28,
+                                  borderRadius: 4,
+                                  backgroundColor: hex,
+                                  border: '1px solid rgba(24,24,27,0.18)',
+                                }}
+                              />
+                            ))}
+                          </div>
+                          <div>
+                            <div style={{ fontWeight: 600 }}>
+                              {locale === 'zh-TW' ? item.nameZh : item.name}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                              {item.category} · {item.material}
+                              {item.dimensionsText ? ` · ${item.dimensionsText}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td data-label="Price / Cost">
+                        <div className="mono" style={{ fontWeight: 700 }}>
+                          {formatTwd(item.priceTwd)}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                          Cost {formatTwd(item.costTwd)} · Net +{formatTwd(profit)}
+                        </div>
+                      </td>
+                      <td data-label="Storage">
+                        <span className="badge badge-neutral mono">
+                          {item.storageLocation || '—'}
+                        </span>
+                      </td>
+                      <td data-label="Stock Qty">
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ padding: '3px 8px', minHeight: 28 }}
+                            disabled={loading || item.quantity <= 0}
+                            onClick={() => handleQuickAdjustPrintedQty(item, -1)}
+                          >
+                            -1
+                          </button>
+                          <span
+                            className={`badge mono ${
+                              item.quantity <= 0
+                                ? 'badge-danger'
+                                : item.quantity <= 1
+                                ? 'badge-warn'
+                                : 'badge-ok'
+                            }`}
+                          >
+                            {item.quantity} {t.stockPcsUnit}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ padding: '3px 8px', minHeight: 28 }}
+                            disabled={loading}
+                            onClick={() => handleQuickAdjustPrintedQty(item, 1)}
+                          >
+                            +1
+                          </button>
+                        </div>
+                      </td>
+                      <td data-label="Status">
+                        <button
+                          type="button"
+                          className={`badge ${item.active ? 'badge-ok' : 'badge-neutral'}`}
+                          style={{ border: 'none', cursor: 'pointer' }}
+                          onClick={() => handleTogglePrintedActive(item)}
+                        >
+                          {item.active ? 'Public' : 'Hidden'}
+                        </button>
+                      </td>
+                      <td data-label="Actions" className="cell-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() =>
+                            setEditingPrinted({
+                              ...item,
+                              colorHexes: [...item.colorHexes],
+                            })
+                          }
+                        >
+                          <Edit3 size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          onClick={() => handleDeletePrintedItem(item.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

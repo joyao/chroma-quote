@@ -1,12 +1,14 @@
 import type {
   AdminExtraFee,
   AdminFilament,
+  AdminPrintedItem,
   AdminProviderControl,
   AppliedExtraFee,
   PerColorUsage,
   PricingConfig,
   PublicCatalogResponse,
   PublicFilament,
+  PublicPrintedItem,
   PublicProviderControl,
   QuoteRequest,
   QuoteResponse,
@@ -40,6 +42,24 @@ export function toPublicFilament(f: AdminFilament): PublicFilament {
   };
 }
 
+export function toPublicPrintedItem(item: AdminPrintedItem): PublicPrintedItem {
+  return {
+    id: item.id,
+    name: item.name,
+    nameZh: item.nameZh,
+    description: item.description,
+    descriptionZh: item.descriptionZh,
+    category: item.category,
+    material: item.material,
+    colorHexes: item.colorHexes || [],
+    dimensionsText: item.dimensionsText,
+    priceTwd: item.priceTwd,
+    quantity: item.quantity,
+    imageUrl: item.imageUrl || undefined,
+    active: item.active,
+  };
+}
+
 export function toPublicProviderControl(
   c: AdminProviderControl
 ): PublicProviderControl {
@@ -68,7 +88,8 @@ export function buildPublicCatalog(
   filaments: AdminFilament[],
   pricing: PricingConfig,
   extraFees: AdminExtraFee[],
-  providerControls: AdminProviderControl[] = []
+  providerControls: AdminProviderControl[] = [],
+  printedItems: AdminPrintedItem[] = []
 ): PublicCatalogResponse {
   return {
     printer: {
@@ -94,6 +115,9 @@ export function buildPublicCatalog(
       .filter((c) => c.enabled)
       .sort((a, b) => a.sortOrder - b.sortOrder)
       .map(toPublicProviderControl),
+    printedItems: printedItems
+      .filter((item) => item.active)
+      .map(toPublicPrintedItem),
     showDetailedBreakdown: pricing.showDetailedBreakdown,
     currency: pricing.currency,
   };

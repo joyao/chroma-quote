@@ -7,6 +7,7 @@ import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
+  DEFAULT_PRINTED_ITEMS,
   DEFAULT_PROVIDER_CONTROLS,
 } from '../shared/defaultData';
 import { buildPublicCatalog } from '../shared/pricing';
@@ -24,6 +25,7 @@ import type { Locale } from './i18n/translations';
 import { Header, type ActiveView } from './components/Header';
 import { QuoteView } from './components/QuoteView';
 import { CatalogView } from './components/CatalogView';
+import { PrintedStockView } from './components/PrintedStockView';
 import { AdminView } from './components/AdminView';
 
 const LOCALE_KEY = 'chroma_quote_locale';
@@ -48,7 +50,8 @@ export function App() {
       DEFAULT_FILAMENTS,
       DEFAULT_PRICING_CONFIG,
       DEFAULT_EXTRA_FEES,
-      DEFAULT_PROVIDER_CONTROLS
+      DEFAULT_PROVIDER_CONTROLS,
+      DEFAULT_PRINTED_ITEMS
     )
   );
   const [model, setModel] = useState<ParsedModel | null>(null);
@@ -163,6 +166,13 @@ export function App() {
             filaments={catalog.filaments}
             locale={locale}
             onSelectForQuote={handleSelectFilamentFromCatalog}
+          />
+        )}
+
+        {activeView === 'stock' && (
+          <PrintedStockView
+            items={catalog.printedItems || []}
+            locale={locale}
           />
         )}
 
