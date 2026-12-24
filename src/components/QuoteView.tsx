@@ -33,6 +33,7 @@ import {
   parseMakerWorldSmartText,
   parseMakerWorldUrl,
 } from '../../shared/makerworld';
+import { estimatePrimeTowerFootprintMm } from '../../shared/pricing';
 import {
   estimatePartLayerSwaps,
   estimatePlatesNeeded,
@@ -463,6 +464,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         totalSwaps: transitions.length,
         overlappingLayers: 0,
         totalLayers: 0,
+        lastSwapHeightMm: 0,
         transitions,
       };
     }
@@ -502,23 +504,43 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         ? model.components.map((c) => ({
             x: (c.dimensionsMm?.x ?? 0) * (scalePercent / 100),
             y: (c.dimensionsMm?.y ?? 0) * (scalePercent / 100),
+            z: (c.dimensionsMm?.z ?? 10) * (scalePercent / 100),
           }))
         : [];
     const originalPlates = Math.max(1, meta.plateCount);
+    const seq: 'by_layer' | 'by_object' =
+      isSeparateObjects && printByObjectSequential ? 'by_object' : 'by_layer';
+    const isMulti = effectiveFilamentsForQuote.length > 1;
+    const primeTowerMm =
+      seq === 'by_layer' && isMulti
+        ? estimatePrimeTowerFootprintMm(
+            effectiveFilamentsForQuote.length,
+            layerHeightMm,
+            partLayerSwapInfo?.totalSwaps || colorChanges || 20,
+            partLayerSwapInfo?.lastSwapHeightMm || model.dimensionsMm.z * (scalePercent / 100)
+          )
+        : undefined;
     const minPlates =
       footprints.length > 0
         ? Math.min(
             originalPlates,
-            estimatePlatesNeeded(footprints, catalog.printer.xMm, catalog.printer.yMm)
+            estimatePlatesNeeded(
+              footprints,
+              catalog.printer.xMm,
+              catalog.printer.yMm,
+              catalog.printer.zMm,
+              { printSequence: seq, supports, primeTowerMm }
+            )
           )
         : originalPlates;
     // Footprint of ONE copy of the whole job (only meaningful when it all fits on one plate)
     let footprintMm: { x: number; y: number } | undefined;
-    if (footprints.length > 0) {
-      const area = footprints.reduce((s, f) => s + (f.x + 6) * (f.y + 6), 0);
-      const side = Math.sqrt(area / 0.85) - 6;
-      footprintMm = { x: Math.round(side), y: Math.round(side) };
-    } else if (originalPlates === 1) {
+    if (footprints.length === 1) {
+      footprintMm = {
+        x: Math.round(footprints[0].x),
+        y: Math.round(footprints[0].y),
+      };
+    } else if (footprints.length === 0 && originalPlates === 1) {
       footprintMm = {
         x: Math.round(model.dimensionsMm.x * (scalePercent / 100)),
         y: Math.round(model.dimensionsMm.y * (scalePercent / 100)),
@@ -529,8 +551,21 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       minPlates,
       canConsolidate: minPlates < originalPlates,
       footprintMm,
+      objectFootprintsMm: footprints.length > 1 ? footprints : undefined,
     };
-  }, [using3mfSlicerSpecs, model, isSeparateObjects, scalePercent, catalog.printer]);
+  }, [
+    using3mfSlicerSpecs,
+    model,
+    isSeparateObjects,
+    printByObjectSequential,
+    effectiveFilamentsForQuote.length,
+    layerHeightMm,
+    partLayerSwapInfo,
+    colorChanges,
+    supports,
+    scalePercent,
+    catalog.printer,
+  ]);
 
   const consolidationActive = Boolean(
     plateConsolidation?.canConsolidate && consolidatePlates
@@ -730,11 +765,24 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             ? partLayerSwapInfo.totalSwaps
             : colorChanges;
 
-        // Sliced .3mf already contains its own purge; only merged plates create EXTRA swaps
-        const sendTransitions =
-          partLayerSwapInfo &&
-          partLayerSwapInfo.transitions.length > 0 &&
-          (!using3mfSlicerSpecs || consolidationActive);
+        const sendTransitions = Boolean(
+          partLayerSwapInfo && partLayerSwapInfo.transitions.length > 0
+        );
+
+        const printSequence: 'by_layer' | 'by_object' =
+          isSeparateObjects && printByObjectSequential ? 'by_object' : 'by_layer';
+
+        const objectFootprintsMm =
+          !usingMakerWorldSpecs &&
+          isSeparateObjects &&
+          model?.components &&
+          model.components.length > 1
+            ? model.components.map((c) => ({
+                x: Math.round((c.dimensionsMm?.x ?? 0) * (scalePercent / 100) * 10) / 10,
+                y: Math.round((c.dimensionsMm?.y ?? 0) * (scalePercent / 100) * 10) / 10,
+                z: Math.round((c.dimensionsMm?.z ?? 10) * (scalePercent / 100) * 10) / 10,
+              }))
+            : undefined;
 
         const res = await requestQuote({
           fileName: usingMakerWorldSpecs
@@ -754,6 +802,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             sharePercent: s.sharePercent,
           })),
           colorChanges: computedSwaps,
+          printSequence,
+          ...(partLayerSwapInfo && partLayerSwapInfo.lastSwapHeightMm > 0
+            ? { primeTowerHeightMm: partLayerSwapInfo.lastSwapHeightMm }
+            : {}),
+          ...(objectFootprintsMm ? { objectFootprintsMm } : {}),
           ...(sendTransitions ? { swapTransitions: partLayerSwapInfo!.transitions } : {}),
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
@@ -792,6 +845,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     effectiveFilamentsForQuote,
     multicolorMode,
     isComponentColorMode,
+    isSeparateObjects,
+    printByObjectSequential,
     resolvedComponentFilaments,
     colors,
     plateConsolidation,
@@ -2701,22 +2756,35 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
               {(quote.purgeMethod === 'weighted_transitions' ||
                 quote.purgeMethod === 'slicer_exact' ||
+                quote.primeTowerUsed ||
+                quantity > 1 ||
                 (quote.platesUsed ?? 1) > 1 ||
                 (quote.copiesPerPlate ?? 1) > 1) && (
                 <div
                   id="purge-method-note"
-                  style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 6, lineHeight: 1.45 }}
+                  style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 6, lineHeight: 1.5 }}
                 >
                   {quote.purgeMethod === 'slicer_exact'
                     ? t.purgeMethodSlicer
                     : quote.purgeMethod === 'weighted_transitions'
-                    ? `${t.purgeMethodWeighted}${quote.primeTowerUsed ? ` ${t.purgePrimeTowerIncluded}` : ''}`
+                    ? t.purgeMethodWeighted
                     : ''}
-                  {(quote.platesUsed ?? 1) > 1 || (quote.copiesPerPlate ?? 1) > 1
-                    ? ` ${locale === 'zh-TW'
-                        ? `共 ${quote.platesUsed} 盤${(quote.copiesPerPlate ?? 1) > 1 ? `（每盤可放 ${quote.copiesPerPlate} 份）` : ''}`
-                        : `${quote.platesUsed} plate run(s)${(quote.copiesPerPlate ?? 1) > 1 ? ` (${quote.copiesPerPlate} copies per plate)` : ''}`}`
-                    : ''}
+                  {quote.primeTowerUsed && (
+                    <span>
+                      {' '}
+                      {locale === 'zh-TW'
+                        ? `含擦拭塔${quote.primeTowerFootprintMm ? `（佔位 ${quote.primeTowerFootprintMm.x}×${quote.primeTowerFootprintMm.y} mm` : ''}${quote.primeTowerGrams ? `${quote.primeTowerFootprintMm ? '、' : '（'}約 ${quote.primeTowerGrams}g` : ''}${quote.primeTowerFootprintMm || quote.primeTowerGrams ? '）' : ''}，由各色均攤。`
+                        : `Prime tower${quote.primeTowerFootprintMm ? ` (${quote.primeTowerFootprintMm.x}×${quote.primeTowerFootprintMm.y} mm` : ''}${quote.primeTowerGrams ? `${quote.primeTowerFootprintMm ? ', ' : ' ('}~${quote.primeTowerGrams}g` : ''}${quote.primeTowerFootprintMm || quote.primeTowerGrams ? ')' : ''} split across colors.`}
+                    </span>
+                  )}
+                  {(quantity > 1 || (quote.platesUsed ?? 1) > 1 || (quote.copiesPerPlate ?? 1) > 1) && (
+                    <span>
+                      {' '}
+                      {locale === 'zh-TW'
+                        ? `數量 ${quantity} → 每盤可放 ${quote.copiesPerPlate ?? 1} 份，共 ${quote.platesUsed ?? 1} 盤${(quote.copiesPerPlate ?? 1) > 1 && quantity > 1 ? '（同盤換色、沖洗與擦拭塔以每盤計算）' : ''}${quote.platePackingMode === 'by_object' ? '〔逐件模式：安全間距 73 mm、橫樑限高 25 mm、無擦拭塔〕' : ''}。`
+                        : `Qty ${quantity} → ${quote.copiesPerPlate ?? 1}/plate across ${quote.platesUsed ?? 1} plate(s)${(quote.copiesPerPlate ?? 1) > 1 && quantity > 1 ? ' (swaps, flush & prime tower shared per plate)' : ''}${quote.platePackingMode === 'by_object' ? ' [By Object: 73 mm clearance, 25 mm rod height limit, no prime tower]' : ''}.`}
+                    </span>
+                  )}
                 </div>
               )}
 

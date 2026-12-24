@@ -256,6 +256,12 @@ export interface QuoteRequest {
   colorChanges: number;
   /** Optional exact from→to swap list (e.g. simulated from part Z-overlap). Falls back to a cyclic AMS order. */
   swapTransitions?: SwapTransitionInput[];
+  /** Bambu Studio print sequence: 'by_layer' (default, prime tower enabled) or 'by_object' (sequential, 73mm A1 clearance, 25mm rod height limit, no prime tower) */
+  printSequence?: 'by_layer' | 'by_object';
+  /** Exact Z height (mm) of the last color-change layer; prime tower stops growing above this height */
+  primeTowerHeightMm?: number;
+  /** Individual object bounding boxes (mm, already scaled) for accurate 2D multi-object plate packing */
+  objectFootprintsMm?: Array<{ x: number; y: number; z: number }>;
   selectedExtraFeeIds: string[];
   selectedControls?: Record<string, string | boolean>;
   directMetrics?: DirectSlicerMetrics;
@@ -369,6 +375,12 @@ export interface QuoteResponse {
   purgeMethod?: PurgeMethod;
   totalSwaps?: number;
   primeTowerUsed?: boolean;
+  /** Estimated total prime tower weight (g) across all plates (0 when disabled or By Object) */
+  primeTowerGrams?: number;
+  /** Reserved XY footprint (mm) of the prime tower incl. 3 mm brim on each plate */
+  primeTowerFootprintMm?: { x: number; y: number };
+  /** Packing rule used to fit copies onto the build plate */
+  platePackingMode?: 'by_layer' | 'by_object';
   /** Number of print runs (plates) this quote assumes */
   platesUsed?: number;
   /** Copies of the job that fit on one plate */

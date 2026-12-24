@@ -1,5 +1,9 @@
 import JSZip from 'jszip';
 import * as THREE from 'three';
+import {
+  packObjectsOntoPlates,
+  type PlatePackingOptions,
+} from '../../shared/pricing';
 
 export interface Slicer3mfFilament {
   slotId: string;
@@ -1648,6 +1652,8 @@ export function estimatePartLayerSwaps(
   totalSwaps: number;
   overlappingLayers: number;
   totalLayers: number;
+  /** Exact Z height (mm) of the last layer that had a filament swap (prime tower stops here) */
+  lastSwapHeightMm: number;
   transitions: PartSwapTransition[];
 } {
   const scale = Math.max(0.1, scalePercent / 100);
@@ -1677,17 +1683,20 @@ export function estimatePartLayerSwaps(
   const totalLayers = Math.max(1, Math.ceil(maxZ / lh));
   let totalSwaps = 0;
   let overlappingLayers = 0;
+  let lastSwapHeightMm = 0;
   let currentFilament: string | null = null;
   const pairCounts = new Map<string, number>();
 
-  const recordSwap = (from: string, to: string) => {
+  const recordSwap = (from: string, to: string, zTopMm: number) => {
     totalSwaps++;
+    if (zTopMm > lastSwapHeightMm) lastSwapHeightMm = zTopMm;
     const key = `${from}\u0000${to}`;
     pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
   };
 
   for (let layer = 0; layer < totalLayers; layer++) {
     const zMid = (layer + 0.5) * lh;
+    const zTop = (layer + 1) * lh;
     const activeSet = new Set<string>();
     for (const r of ranges) {
       if (r.filId && zMid >= r.zMin && zMid <= r.zMax) activeSet.add(r.filId);
@@ -1708,7 +1717,7 @@ export function estimatePartLayerSwaps(
         continue;
       }
       if (fil !== currentFilament) {
-        recordSwap(currentFilament, fil);
+        recordSwap(currentFilament, fil, zTop);
         currentFilament = fil;
       }
     }
@@ -1720,26 +1729,32 @@ export function estimatePartLayerSwaps(
     transitions.push({ fromFilamentId, toFilamentId, count });
   }
 
-  return { totalSwaps, overlappingLayers, totalLayers, transitions };
+  return {
+    totalSwaps,
+    overlappingLayers,
+    totalLayers,
+    lastSwapHeightMm: Math.round(lastSwapHeightMm * 10) / 10,
+    transitions,
+  };
 }
 
-/** Rough bed-packing check: how many A1 plates are needed for these object footprints. */
+/** Bambu A1 2D shelf bed-packing check: how many plates are needed for these object footprints. */
 export function estimatePlatesNeeded(
-  footprintsMm: Array<{ x: number; y: number }>,
+  footprintsMm: Array<{ x: number; y: number; z?: number }>,
   bedXMm: number,
   bedYMm: number,
-  packingEfficiency = 0.65,
-  spacingMm = 6
+  bedZMm = 256,
+  options: Partial<PlatePackingOptions> = {}
 ): number {
-  if (footprintsMm.length === 0) return 1;
-  const usable = bedXMm * bedYMm * packingEfficiency;
-  let area = 0;
-  for (const f of footprintsMm) {
-    // Any single object that cannot fit even alone keeps its own plate
-    if (f.x > bedXMm || f.y > bedYMm) return footprintsMm.length;
-    area += (f.x + spacingMm) * (f.y + spacingMm);
-  }
-  return Math.max(1, Math.ceil(area / usable));
+  return packObjectsOntoPlates(
+    footprintsMm,
+    { x: bedXMm, y: bedYMm, z: bedZMm },
+    {
+      printSequence: options.printSequence || 'by_layer',
+      supports: options.supports || 'none',
+      primeTowerMm: options.primeTowerMm,
+    }
+  );
 }
 
 async function parseZipBuffer(

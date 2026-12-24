@@ -26,6 +26,19 @@ async function openLocalD1(rootDir: string): Promise<D1DatabaseLike> {
   const dbPath = path.join(dbDir, 'chroma-quote.sqlite');
   const db = new DatabaseSync(dbPath);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS _local_migrations (
+      name TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+  const applied = new Set(
+    (db.prepare('SELECT name FROM _local_migrations').all() as Array<{ name: string }>).map(
+      (r) => r.name
+    )
+  );
+  const insertMig = db.prepare('INSERT OR IGNORE INTO _local_migrations (name) VALUES (?)');
+
   const migrationsDir = path.join(rootDir, 'worker', 'migrations');
   if (fs.existsSync(migrationsDir)) {
     const files = fs
@@ -33,8 +46,16 @@ async function openLocalD1(rootDir: string): Promise<D1DatabaseLike> {
       .filter((f) => f.endsWith('.sql'))
       .sort();
     for (const file of files) {
+      if (applied.has(file)) continue;
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
-      db.exec(sql);
+      try {
+        db.exec(sql);
+      } catch (err) {
+        // Legacy .local-db created before _local_migrations existed may already have ALTER columns
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/duplicate column name/i.test(msg)) throw err;
+      }
+      insertMig.run(file);
     }
   }
 

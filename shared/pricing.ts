@@ -152,11 +152,34 @@ function relativeLuminance(hex: string): number {
 }
 
 /**
- * Relative flush multiplier for one AMS swap FROM → TO (1.0 ≈ an "average" swap).
- * Mirrors Bambu Studio's flushing-volume matrix behavior:
- *  - dark → light (e.g. black → white) needs the most flushing (up to 2.4×)
- *  - light → dark is cheap, since the dark color hides residue
- *  - near-identical colors need very little
+ * Official Bambu Studio / Bambu Lab A1 (0.4 mm nozzle) plate-packing and prime-tower constants.
+ * Sources: Bambu Studio `Bambu Lab A1 0.4 nozzle.json` and `0.20mm Standard @BBL` process profile.
+ */
+export const BAMBU_A1_LIMITS = {
+  /** Edge margin per side of the 256×256 bed (usable = 252×252 mm) */
+  bedEdgeMarginMm: 2,
+  /** Default Auto-Arrange object spacing in By Layer mode (Bambu default ≈ 3.81–4 mm) */
+  byLayerSpacingMm: 4,
+  /** Extra XY spacing when supports/brim are enabled */
+  supportExtraSpacingMm: 4,
+  /** Bambu A1 `extruder_clearance_max_radius` for By Object sequential printing (mm) */
+  byObjectClearanceRadiusMm: 73,
+  /** Bambu A1 `extruder_clearance_height_to_rod` — X-axis gantry rail clearance (mm) */
+  byObjectHeightToRodMm: 25,
+  /** Bambu Studio default `prime_tower_width` (mm) */
+  primeTowerWidthMm: 35,
+  /** Bambu Studio default `prime_tower_brim_width` (mm) on each side */
+  primeTowerBrimMm: 3,
+  /** Bambu Studio default `prime_volume` extruded on the prime tower per tool change (mm³) */
+  primeVolumeMm3PerSwap: 45,
+} as const;
+
+/**
+ * Relative flush multiplier for one AMS swap FROM → TO (1.0 ≈ an "average" swap ≈ 280–350 mm³).
+ * Mirrors Bambu Studio's flushing-volume matrix:
+ *  - dark → light (e.g. black → white) needs the most flushing (~1.8–2.2×)
+ *  - light → dark is cheap (~0.45–0.65×), since the dark color hides residue
+ *  - near-identical colors need the minimum flush (~0.3–0.4×)
  */
 export function flushFactor(fromHex: string, toHex: string): number {
   const lumFrom = Math.sqrt(relativeLuminance(fromHex));
@@ -164,8 +187,272 @@ export function flushFactor(fromHex: string, toHex: string): number {
   const [r1, g1, b1] = hexToRgb01(fromHex);
   const [r2, g2, b2] = hexToRgb01(toHex);
   const colorDist = Math.sqrt((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) / Math.sqrt(3);
-  const factor = 0.45 + 1.6 * Math.max(0, lumTo - lumFrom) + 0.55 * colorDist;
-  return Math.max(0.35, Math.min(2.4, factor));
+  const factor = 0.35 + 1.55 * Math.max(0, lumTo - lumFrom) + 0.35 * colorDist;
+  return Math.max(0.3, Math.min(2.2, factor));
+}
+
+/**
+ * Estimate the XY footprint (mm) of Bambu Studio's prime tower including its 3 mm brim.
+ * Default width = 35 mm + 2×3 mm brim = 41 mm; depth scales with max swaps per layer.
+ */
+export function estimatePrimeTowerFootprintMm(
+  colorCount: number,
+  layerHeightMm: number,
+  swapsPerPlate: number,
+  towerHeightMm: number
+): { x: number; y: number } {
+  const brim = BAMBU_A1_LIMITS.primeTowerBrimMm * 2;
+  const widthMm = BAMBU_A1_LIMITS.primeTowerWidthMm + brim; // 41 mm
+  const lh = Math.max(0.08, layerHeightMm || 0.2);
+  const estLayers = Math.max(1, Math.ceil(Math.max(lh, towerHeightMm) / lh));
+  const maxSwapsInLayer = Math.max(
+    1,
+    Math.min(Math.max(1, colorCount - 1), Math.ceil(swapsPerPlate / estLayers))
+  );
+  // Active band depth = prime_volume / (width * layer_height * packing) + sparse base + brim
+  const activeDepthMm =
+    (maxSwapsInLayer * BAMBU_A1_LIMITS.primeVolumeMm3PerSwap) /
+    (BAMBU_A1_LIMITS.primeTowerWidthMm * lh * 0.85);
+  const depthMm = Math.round(Math.max(26, Math.min(56, 14 + activeDepthMm + brim)));
+  return { x: widthMm, y: depthMm };
+}
+
+/**
+ * Estimate the plastic mass (g) of ONE Bambu Studio prime tower on a plate.
+ *  - Active priming extrusion: swapsPerPlate × 45 mm³ (Bambu `prime_volume` default)
+ *  - Sparse hollow shell on non-swap layers up to the last color-change height
+ *  - 3 mm brim base (~0.45 cm³)
+ * Scaled linearly by `configPrimeTowerGrams / 12` so admin tuning (or 0 = off) is respected.
+ */
+export function estimatePrimeTowerGrams(
+  swapsPerPlate: number,
+  towerHeightMm: number,
+  layerHeightMm: number,
+  avgDensityGPerCm3: number,
+  configPrimeTowerGrams: number
+): number {
+  if (configPrimeTowerGrams <= 0 || swapsPerPlate <= 0) return 0;
+  const lh = Math.max(0.08, layerHeightMm || 0.2);
+  const height = Math.max(lh, towerHeightMm || 10);
+  const towerLayers = Math.max(1, Math.ceil(height / lh));
+  const activeLayers = Math.min(towerLayers, swapsPerPlate);
+  const sparseLayers = Math.max(0, towerLayers - activeLayers);
+
+  const activeCm3 = (swapsPerPlate * BAMBU_A1_LIMITS.primeVolumeMm3PerSwap) / 1000;
+  // Non-swap layers still build sparse support walls (~35 mm² cross-section) up to the last swap
+  const sparseCm3 = sparseLayers * lh * 0.035;
+  const brimCm3 = 0.45;
+  const scaleFactor = configPrimeTowerGrams / 12;
+  return Math.max(0.5, (activeCm3 + sparseCm3 + brimCm3) * avgDensityGPerCm3 * scaleFactor);
+}
+
+export interface PlatePackingOptions {
+  printSequence: 'by_layer' | 'by_object';
+  supports: 'none' | 'light' | 'heavy';
+  primeTowerMm?: { x: number; y: number };
+}
+
+/**
+ * Exact 2D grid packing for identical copies on one Bambu Lab A1 build plate.
+ *  - Tries 0° and 90° object rotations.
+ *  - By Layer: 4 mm spacing (+4 mm if supports) and reserves the prime tower corner (trying
+ *    both tower orientations) by excluding only grid cells that collide with the tower box.
+ *  - By Object: 73 mm toolhead clearance (`extruder_clearance_max_radius`), no prime tower;
+ *    if height > 25 mm (`extruder_clearance_height_to_rod`), restricts to 1 object per Y lane
+ *    so the X-axis gantry rail never hits a finished copy.
+ */
+export function calculateCopiesPerPlate(
+  footprintMm: { x: number; y: number },
+  heightMm: number,
+  bedMm: { x: number; y: number; z: number },
+  options: PlatePackingOptions
+): number {
+  const fx = footprintMm.x;
+  const fy = footprintMm.y;
+  if (!(fx > 0 && fy > 0)) return 1;
+  if (heightMm > bedMm.z) return 1;
+
+  const fitsBedRaw =
+    (fx <= bedMm.x && fy <= bedMm.y) || (fy <= bedMm.x && fx <= bedMm.y);
+  if (!fitsBedRaw) return 1;
+
+  const usableX = Math.max(1, bedMm.x - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
+  const usableY = Math.max(1, bedMm.y - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
+
+  const orientations: Array<[number, number]> =
+    Math.abs(fx - fy) < 0.01 ? [[fx, fy]] : [[fx, fy], [fy, fx]];
+
+  if (options.printSequence === 'by_object') {
+    const gap = BAMBU_A1_LIMITS.byObjectClearanceRadiusMm;
+    let best = 1;
+    for (const [w, d] of orientations) {
+      if (w > usableX || d > usableY) continue;
+      if (heightMm <= BAMBU_A1_LIMITS.byObjectHeightToRodMm) {
+        const cols = Math.floor((usableX + gap) / (w + gap));
+        const rows = Math.floor((usableY + gap) / (d + gap));
+        best = Math.max(best, cols * rows);
+      } else {
+        // Taller than A1 gantry rod (25 mm): at most 1 object per front-to-back Y lane
+        const rows = Math.floor((usableY + gap) / (d + gap));
+        best = Math.max(best, rows);
+      }
+    }
+    return Math.max(1, best);
+  }
+
+  const gap =
+    BAMBU_A1_LIMITS.byLayerSpacingMm +
+    (options.supports !== 'none' ? BAMBU_A1_LIMITS.supportExtraSpacingMm : 0);
+  const tower = options.primeTowerMm;
+  const towerOrientations: Array<[number, number]> = tower
+    ? Math.abs(tower.x - tower.y) < 0.01
+      ? [[tower.x, tower.y]]
+      : [[tower.x, tower.y], [tower.y, tower.x]]
+    : [];
+
+  let best = 1;
+  for (const [w, d] of orientations) {
+    if (w > usableX || d > usableY) continue;
+    const cols = Math.floor((usableX + gap) / (w + gap));
+    const rows = Math.floor((usableY + gap) / (d + gap));
+    if (!tower) {
+      best = Math.max(best, cols * rows);
+      continue;
+    }
+    for (const [tw, td] of towerOrientations) {
+      if (tw > usableX || td > usableY) continue;
+      const limitX = usableX - tw - gap;
+      const limitY = usableY - td - gap;
+      let count = 0;
+      for (let c = 0; c < cols; c++) {
+        const cellMaxX = c * (w + gap) + w;
+        for (let r = 0; r < rows; r++) {
+          const cellMaxY = r * (d + gap) + d;
+          // Cell fits as long as it stays outside the back-right prime tower exclusion box
+          if (cellMaxX <= limitX || cellMaxY <= limitY) {
+            count++;
+          }
+        }
+      }
+      best = Math.max(best, count);
+    }
+  }
+  return Math.max(1, best);
+}
+
+/**
+ * 2D shelf bin-packing for heterogeneous sets of objects across Bambu A1 build plates.
+ * Mirrors Bambu Studio's Auto-Arrange (largest footprint first, 0°/90° rotation, optional
+ * prime-tower corner reservation in By Layer, and 73 mm clearance + 25 mm rod height limit
+ * in By Object where at most 1 tall object may print last in each Y lane).
+ */
+export function packObjectsOntoPlates(
+  objects: Array<{ x: number; y: number; z?: number }>,
+  bedMm: { x: number; y: number; z: number },
+  options: PlatePackingOptions
+): number {
+  if (objects.length === 0) return 1;
+
+  const usableX = Math.max(1, bedMm.x - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
+  const usableY = Math.max(1, bedMm.y - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
+  const isByObject = options.printSequence === 'by_object';
+  const gap = isByObject
+    ? BAMBU_A1_LIMITS.byObjectClearanceRadiusMm
+    : BAMBU_A1_LIMITS.byLayerSpacingMm +
+      (options.supports !== 'none' ? BAMBU_A1_LIMITS.supportExtraSpacingMm : 0);
+  const tower = isByObject ? undefined : options.primeTowerMm;
+  const tw = tower ? Math.min(tower.x, tower.y) : 0;
+  const td = tower ? Math.max(tower.x, tower.y) : 0;
+  const limitX = tower ? usableX - tw - gap : usableX;
+  const limitY = tower ? usableY - td - gap : usableY;
+
+  let oversizedPlates = 0;
+  const packable: Array<{ x: number; y: number; z: number }> = [];
+  for (const obj of objects) {
+    const ox = Math.max(0.1, obj.x);
+    const oy = Math.max(0.1, obj.y);
+    const oz = Math.max(0.1, obj.z ?? 10);
+    const fitsRaw =
+      oz <= bedMm.z &&
+      ((ox <= usableX && oy <= usableY) || (oy <= usableX && ox <= usableY));
+    if (!fitsRaw) {
+      oversizedPlates++;
+    } else {
+      packable.push({ x: ox, y: oy, z: oz });
+    }
+  }
+  if (packable.length === 0) return Math.max(1, oversizedPlates);
+
+  // Largest footprint first (matches libnest2d descending-size heuristic)
+  packable.sort((a, b) => Math.max(b.x, b.y) - Math.max(a.x, a.y) || b.x * b.y - a.x * a.y);
+
+  interface Shelf {
+    y: number;
+    depth: number;
+    usedX: number;
+    hasTallObject: boolean;
+  }
+  const plates: Array<{ shelves: Shelf[] }> = [];
+
+  const shelfMaxX = (yBottom: number, rowDepth: number) =>
+    tower && yBottom + rowDepth > limitY ? limitX : usableX;
+
+  for (const item of packable) {
+    const isTall = isByObject && item.z > BAMBU_A1_LIMITS.byObjectHeightToRodMm;
+    const candidates: Array<[number, number]> =
+      Math.abs(item.x - item.y) < 0.01
+        ? [[item.x, item.y]]
+        : [
+            [Math.max(item.x, item.y), Math.min(item.x, item.y)],
+            [Math.min(item.x, item.y), Math.max(item.x, item.y)],
+          ];
+
+    let placed = false;
+
+    for (const plate of plates) {
+      // 1) Try an existing shelf
+      for (const shelf of plate.shelves) {
+        if (isTall && shelf.hasTallObject) continue;
+        for (const [w, d] of candidates) {
+          const newDepth = Math.max(shelf.depth, d);
+          if (shelf.y + newDepth > usableY) continue;
+          const nextX = shelf.usedX + gap + w;
+          if (nextX <= shelfMaxX(shelf.y, newDepth)) {
+            shelf.usedX = nextX;
+            shelf.depth = newDepth;
+            if (isTall) shelf.hasTallObject = true;
+            placed = true;
+            break;
+          }
+        }
+        if (placed) break;
+      }
+      if (placed) break;
+
+      // 2) Try starting a new shelf on this plate
+      const last = plate.shelves[plate.shelves.length - 1];
+      const nextY = last ? last.y + last.depth + gap : 0;
+      for (const [w, d] of candidates) {
+        if (nextY + d <= usableY && w <= shelfMaxX(nextY, d)) {
+          plate.shelves.push({ y: nextY, depth: d, usedX: w, hasTallObject: isTall });
+          placed = true;
+          break;
+        }
+      }
+      if (placed) break;
+    }
+
+    if (!placed) {
+      // Open a fresh plate; pick the shallower orientation to leave Y room for more shelves
+      const [w, d] =
+        candidates.find(([cw, cd]) => cw <= usableX && cd <= usableY) || candidates[0];
+      plates.push({
+        shelves: [{ y: 0, depth: d, usedX: w, hasTallObject: isTall }],
+      });
+    }
+  }
+
+  return Math.max(1, oversizedPlates + plates.length);
 }
 
 export function calculateServerQuote(
@@ -181,6 +468,8 @@ export function calculateServerQuote(
   const layerHeight = Math.max(0.08, Math.min(0.36, req.layerHeightMm || 0.2));
   const infillPct = Math.max(0, Math.min(100, req.infillPercent ?? 15));
   const wallLoops = Math.max(1, Math.min(8, Math.round(req.wallLoops || 3)));
+  const printSequence: 'by_layer' | 'by_object' =
+    req.printSequence === 'by_object' ? 'by_object' : 'by_layer';
 
   const direct = req.directMetrics;
   const useDirectMetrics = Boolean(
@@ -194,11 +483,17 @@ export function calculateServerQuote(
     z: roundOneDecimal(req.dimensionsMm.z * scale),
   };
 
+  const bedMm = {
+    x: pricing.buildVolumeX,
+    y: pricing.buildVolumeY,
+    z: pricing.buildVolumeZ,
+  };
+
   const fitsBuildPlate = useDirectMetrics
     ? true
-    : scaledDimensionsMm.x <= pricing.buildVolumeX &&
-      scaledDimensionsMm.y <= pricing.buildVolumeY &&
-      scaledDimensionsMm.z <= pricing.buildVolumeZ;
+    : scaledDimensionsMm.z <= bedMm.z &&
+      ((scaledDimensionsMm.x <= bedMm.x && scaledDimensionsMm.y <= bedMm.y) ||
+        (scaledDimensionsMm.y <= bedMm.x && scaledDimensionsMm.x <= bedMm.y));
 
   // Volume scales by s^3, surface area scales by s^2
   const scaledVolumeCm3 = Math.max(0.05, req.volumeCm3 * scale * scale * scale);
@@ -251,46 +546,21 @@ export function calculateServerQuote(
       : [];
 
   const totalShare = activeColors.reduce((sum, c) => sum + c.sharePercent, 0) || 100;
+  const avgDensity =
+    activeColors.reduce((sum, c) => sum + c.filament.densityGPerCm3 * c.sharePercent, 0) /
+      totalShare || 1.24;
   const isMulticolor = activeColors.length > 1;
   const effectiveSwaps = isMulticolor
     ? Math.max(activeColors.length - 1, Math.min(2000, Math.round(req.colorChanges || 0)))
     : 0;
 
-  // ---- Plate planning ----
-  // Direct metrics (sliced .3mf / MakerWorld): the sliced job may span several plates. If the
-  // objects can be re-packed onto fewer A1 plates, and several copies fit on one plate, we save
-  // per-plate overhead (heat-up, bed leveling, prime line) and multicolor purge per plate.
-  const bedArea = pricing.buildVolumeX * pricing.buildVolumeY * 0.65;
-  const originalPlates = useDirectMetrics
-    ? Math.max(1, Math.round(direct!.originalPlates || 1))
-    : 1;
-  const targetPlates = useDirectMetrics
-    ? Math.max(1, Math.min(originalPlates, Math.round(direct!.targetPlates || originalPlates)))
-    : 1;
-  const footprint = useDirectMetrics ? direct!.footprintMm : undefined;
-  const copiesPerPlate =
-    useDirectMetrics && targetPlates === 1 && footprint && footprint.x > 0 && footprint.y > 0 &&
-    footprint.x <= pricing.buildVolumeX && footprint.y <= pricing.buildVolumeY
-      ? Math.max(1, Math.floor(bedArea / ((footprint.x + 6) * (footprint.y + 6))))
-      : 1;
-
-  // Number of physical print runs. For direct metrics, purge/prime-tower is per RUN.
-  const batchPlates = useDirectMetrics
-    ? Math.ceil(quantity / copiesPerPlate) * targetPlates
-    : Math.max(
-        1,
-        Math.ceil(
-          (quantity * Math.max(1, scaledDimensionsMm.x * scaledDimensionsMm.y)) / bedArea
-        )
-      );
-
-  // ---- Weighted AMS flush model (per plate) ----
+  // ---- Weighted AMS flush & prime tower model (per plate) ----
   // Every swap flushes the INCOMING filament through the nozzle, so purge grams are charged
   // to the incoming filament at its own price. Dark → light needs far more flushing than
-  // light → dark (same idea as Bambu Studio's flushing-volume matrix).
+  // light → dark (Bambu Studio flushing-volume matrix behavior).
   const activeIds = activeColors.map((c) => c.filament.id);
   const activeIdSet = new Set(activeIds);
-  const transitions: Array<{ from: AdminFilament; to: AdminFilament; count: number }> = [];
+  const baselineTransitions: Array<{ from: AdminFilament; to: AdminFilament; count: number }> = [];
 
   const providedTransitions = (req.swapTransitions || []).slice(0, 64).filter(
     (tr) =>
@@ -300,12 +570,10 @@ export function calculateServerQuote(
       activeIdSet.has(tr.toFilamentId)
   );
 
-  // In slicer-exact mode, purge is already inside each slot's used_g. Only EXTRA swaps created by
-  // merging differently-colored plates into one plate (sent explicitly by the client) are added.
-  if (isMulticolor && (!useSlicerExact || providedTransitions.length > 0)) {
+  if (isMulticolor) {
     if (providedTransitions.length > 0) {
       for (const tr of providedTransitions) {
-        transitions.push({
+        baselineTransitions.push({
           from: filamentMap.get(tr.fromFilamentId)!,
           to: filamentMap.get(tr.toFilamentId)!,
           count: Math.min(2000, Math.round(tr.count)),
@@ -322,7 +590,7 @@ export function calculateServerQuote(
       }
       for (const [key, count] of pairCounts.entries()) {
         const [fromIdx, toIdx] = key.split('>').map(Number);
-        transitions.push({
+        baselineTransitions.push({
           from: activeColors[fromIdx].filament,
           to: activeColors[toIdx].filament,
           count,
@@ -331,44 +599,193 @@ export function calculateServerQuote(
     }
   }
 
-  const totalTransitionSwaps = transitions.reduce((sum, tr) => sum + tr.count, 0);
-  // Sequential By-Object / pure layer-split only switches once per color → no prime tower
-  const needsPrimeTower =
-    isMulticolor && transitions.length > 0 && totalTransitionSwaps > activeColors.length - 1;
+  const baselineSwapsPerPlate = baselineTransitions.reduce((sum, tr) => sum + tr.count, 0);
 
-  const purgeGramsPerPlateById = new Map<string, number>();
-  const swapInCountById = new Map<string, number>();
-  for (const tr of transitions) {
-    const grams = pricing.amsPurgeGramsPerSwap * flushFactor(tr.from.colorHex, tr.to.colorHex);
-    purgeGramsPerPlateById.set(
-      tr.to.id,
-      (purgeGramsPerPlateById.get(tr.to.id) || 0) + grams * tr.count
-    );
-    swapInCountById.set(tr.to.id, (swapInCountById.get(tr.to.id) || 0) + tr.count);
-  }
-  if (needsPrimeTower) {
-    // Every active color prints its own layers of the prime tower
-    const towerShare = pricing.amsPrimeTowerGrams / activeColors.length;
-    for (const id of activeIds) {
-      purgeGramsPerPlateById.set(id, (purgeGramsPerPlateById.get(id) || 0) + towerShare);
+  // Bambu Studio rules:
+  //  - By Object mode disables the prime tower automatically (it can only grow upward with the plate).
+  //  - Pure single-switch height-range splits with 1 swap per color also skip the tower.
+  const needsPrimeTower =
+    printSequence !== 'by_object' &&
+    isMulticolor &&
+    pricing.amsPrimeTowerGrams > 0 &&
+    baselineSwapsPerPlate > activeColors.length - 1;
+
+  const towerHeightMm =
+    req.primeTowerHeightMm && req.primeTowerHeightMm > 0
+      ? scaledDimensionsMm.z > 0
+        ? Math.min(scaledDimensionsMm.z, req.primeTowerHeightMm)
+        : req.primeTowerHeightMm
+      : scaledDimensionsMm.z > 0
+      ? scaledDimensionsMm.z
+      : Math.max(10, baselineSwapsPerPlate * layerHeight);
+
+  const primeTowerFootprintMm = needsPrimeTower
+    ? estimatePrimeTowerFootprintMm(
+        activeColors.length,
+        layerHeight,
+        baselineSwapsPerPlate,
+        towerHeightMm
+      )
+    : undefined;
+
+  const primeTowerGramsPerPlate = needsPrimeTower
+    ? estimatePrimeTowerGrams(
+        baselineSwapsPerPlate,
+        towerHeightMm,
+        layerHeight,
+        avgDensity,
+        pricing.amsPrimeTowerGrams
+      )
+    : 0;
+
+  // ---- Bambu A1 plate planning (respects spacing, prime tower corner, and By-Object clearances) ----
+  const originalPlates = useDirectMetrics
+    ? Math.max(1, Math.round(direct!.originalPlates || 1))
+    : 1;
+  const targetPlates = useDirectMetrics
+    ? Math.max(1, Math.min(originalPlates, Math.round(direct!.targetPlates || originalPlates)))
+    : 1;
+  const isConsolidatedMerge = useDirectMetrics && targetPlates < originalPlates;
+
+  const packingOptions: PlatePackingOptions = {
+    printSequence,
+    supports: req.supports,
+    primeTowerMm: primeTowerFootprintMm,
+  };
+
+  const validObjFootprints = (req.objectFootprintsMm || []).filter(
+    (o) => o && o.x > 0 && o.y > 0
+  );
+
+  let copiesPerPlate = 1;
+  let batchPlates = 1;
+
+  if (useDirectMetrics) {
+    if (targetPlates === 1) {
+      if (validObjFootprints.length > 1) {
+        // Replicate the full multi-object set `k` times to see how many full copies share 1 plate
+        const maxProbe = Math.min(64, Math.max(quantity, 16));
+        let fit = 1;
+        for (let k = 2; k <= maxProbe; k++) {
+          const batch: Array<{ x: number; y: number; z: number }> = [];
+          for (let i = 0; i < k; i++) batch.push(...validObjFootprints);
+          if (packObjectsOntoPlates(batch, bedMm, packingOptions) === 1) {
+            fit = k;
+          } else {
+            break;
+          }
+        }
+        copiesPerPlate = fit;
+        if (quantity <= copiesPerPlate) {
+          batchPlates = 1;
+        } else {
+          const allCopies: Array<{ x: number; y: number; z: number }> = [];
+          for (let i = 0; i < quantity; i++) allCopies.push(...validObjFootprints);
+          batchPlates = packObjectsOntoPlates(allCopies, bedMm, packingOptions);
+        }
+      } else {
+        const fp =
+          direct!.footprintMm && direct!.footprintMm.x > 0 && direct!.footprintMm.y > 0
+            ? direct!.footprintMm
+            : scaledDimensionsMm.x > 0 && scaledDimensionsMm.y > 0
+            ? { x: scaledDimensionsMm.x, y: scaledDimensionsMm.y }
+            : undefined;
+        if (fp) {
+          copiesPerPlate = calculateCopiesPerPlate(
+            fp,
+            scaledDimensionsMm.z > 0 ? scaledDimensionsMm.z : 20,
+            bedMm,
+            packingOptions
+          );
+        }
+        batchPlates = Math.ceil(quantity / copiesPerPlate);
+      }
+    } else {
+      copiesPerPlate = 1;
+      batchPlates = quantity * targetPlates;
+    }
+  } else {
+    // Mesh mode
+    if (validObjFootprints.length > 1) {
+      const maxProbe = Math.min(64, Math.max(quantity, 16));
+      let fit = 1;
+      for (let k = 2; k <= maxProbe; k++) {
+        const batch: Array<{ x: number; y: number; z: number }> = [];
+        for (let i = 0; i < k; i++) batch.push(...validObjFootprints);
+        if (packObjectsOntoPlates(batch, bedMm, packingOptions) === 1) {
+          fit = k;
+        } else {
+          break;
+        }
+      }
+      copiesPerPlate = fit;
+      if (quantity <= copiesPerPlate) {
+        batchPlates = 1;
+      } else {
+        const allCopies: Array<{ x: number; y: number; z: number }> = [];
+        for (let i = 0; i < quantity; i++) allCopies.push(...validObjFootprints);
+        batchPlates = packObjectsOntoPlates(allCopies, bedMm, packingOptions);
+      }
+    } else {
+      copiesPerPlate = calculateCopiesPerPlate(
+        { x: scaledDimensionsMm.x, y: scaledDimensionsMm.y },
+        scaledDimensionsMm.z,
+        bedMm,
+        packingOptions
+      );
+      batchPlates = Math.ceil(quantity / copiesPerPlate);
     }
   }
 
-  // MakerWorld page weight already INCLUDES purge → carve the estimate out (capped at 50%)
-  const directTotalGrams = useDirectMetrics ? Math.max(0.5, direct!.weightGrams) * quantity : 0;
-  let purgeScale = 1;
-  if (useDirectMetrics && !useSlicerExact) {
-    const rawPurgeTotal =
-      Array.from(purgeGramsPerPlateById.values()).reduce((s, g) => s + g, 0) * batchPlates;
-    const cap = directTotalGrams * 0.5;
-    if (rawPurgeTotal > cap && rawPurgeTotal > 0) purgeScale = cap / rawPurgeTotal;
+  // Compute per-plate flush grams, prime tower split, and flush-weighted swap duration
+  const rawPurgePerPlateById = new Map<string, number>();
+  const swapInCountById = new Map<string, number>();
+  let rawSwapSecondsPerPlate = 0;
+
+  for (const tr of baselineTransitions) {
+    const factor = flushFactor(tr.from.colorHex, tr.to.colorHex);
+    const grams = pricing.amsPurgeGramsPerSwap * factor;
+    rawPurgePerPlateById.set(
+      tr.to.id,
+      (rawPurgePerPlateById.get(tr.to.id) || 0) + grams * tr.count
+    );
+    swapInCountById.set(tr.to.id, (swapInCountById.get(tr.to.id) || 0) + tr.count);
+    // Mechanical swap cycle (~65%) + color-dependent nozzle flush time (~35% × factor)
+    rawSwapSecondsPerPlate += pricing.amsSwapSeconds * (0.65 + 0.35 * factor) * tr.count;
   }
-  const directPurgeTotal = useDirectMetrics && !useSlicerExact
-    ? Array.from(purgeGramsPerPlateById.values()).reduce((s, g) => s + g, 0) *
-      batchPlates *
-      purgeScale
-    : 0;
+  if (needsPrimeTower && primeTowerGramsPerPlate > 0) {
+    const towerShare = primeTowerGramsPerPlate / activeColors.length;
+    for (const id of activeIds) {
+      rawPurgePerPlateById.set(id, (rawPurgePerPlateById.get(id) || 0) + towerShare);
+    }
+  }
+
+  // Identical copies on 1 plate share the SAME filament swaps, flush, and prime tower (Bambu rule).
+  // For sliced .3mf (where used_g already contains 1-job purge), when copies share plates
+  // (savedPurgePlates > 0), we carve out the embedded purge so only model plastic scales by quantity.
+  const savedPurgePlates = Math.max(0, quantity * originalPlates - batchPlates);
+  const slicerExactCarveOut =
+    useSlicerExact && !isConsolidatedMerge && isMulticolor && savedPurgePlates > 0;
+  const slicerExactAddMergePurge =
+    useSlicerExact && isConsolidatedMerge && isMulticolor && providedTransitions.length > 0;
+
   const slicerGramsTotal = slicerPerFilament.reduce((s, g) => s + g.grams, 0) || 1;
+  const singleJobDirectGrams = useDirectMetrics ? Math.max(0.5, direct!.weightGrams) : 0;
+
+  // MakerWorld direct weight already includes 1-job purge → carve out from ONE job (capped at 75%),
+  // then scale net model weight × quantity and purge × batchPlates.
+  let mwPurgeScale = 1;
+  let mwSingleCopyModelGrams = singleJobDirectGrams;
+  if (useDirectMetrics && !useSlicerExact) {
+    const rawPurgeOneJob =
+      Array.from(rawPurgePerPlateById.values()).reduce((s, g) => s + g, 0) * originalPlates;
+    const cap = singleJobDirectGrams * 0.75;
+    if (rawPurgeOneJob > cap && rawPurgeOneJob > 0) {
+      mwPurgeScale = cap / rawPurgeOneJob;
+    }
+    const carvedPurgeOneJob = rawPurgeOneJob * mwPurgeScale;
+    mwSingleCopyModelGrams = Math.max(0, singleJobDirectGrams - carvedPurgeOneJob);
+  }
 
   const wasteMultiplier = 1 + Math.max(0, pricing.wasteFactorPercent) / 100;
 
@@ -381,18 +798,36 @@ export function calculateServerQuote(
   const perColorUsage: PerColorUsage[] = activeColors.map(({ filament, sharePercent }) => {
     const share = sharePercent / totalShare;
     let modelGrams: number;
+    let purgeGrams: number;
+
     if (useSlicerExact) {
-      // Scale slot grams so they always sum to the sliced total weight
-      modelGrams =
-        (sharePercent / slicerGramsTotal) * Math.max(0.5, direct!.weightGrams) * quantity;
+      const slotOneCopyGrams = (sharePercent / slicerGramsTotal) * singleJobDirectGrams;
+      if (slicerExactCarveOut) {
+        // Carve out embedded 1-plate flush + prime tower so only net model grams multiply by quantity
+        const embeddedPerPlate = Math.min(
+          (slotOneCopyGrams * 0.75) / originalPlates,
+          rawPurgePerPlateById.get(filament.id) || 0
+        );
+        const netModelOneCopy = Math.max(0, slotOneCopyGrams - embeddedPerPlate * originalPlates);
+        modelGrams = netModelOneCopy * quantity;
+        purgeGrams = embeddedPerPlate * batchPlates;
+      } else if (slicerExactAddMergePurge) {
+        // Original plates were separate; merging onto fewer plates adds new By-Layer swaps per plate
+        modelGrams = slotOneCopyGrams * quantity;
+        purgeGrams = (rawPurgePerPlateById.get(filament.id) || 0) * batchPlates;
+      } else {
+        // 1 copy (or 1 copy/plate): keep 100% exact sliced used_g (flush + tower already inside)
+        modelGrams = slotOneCopyGrams * quantity;
+        purgeGrams = 0;
+      }
     } else if (useDirectMetrics) {
-      modelGrams = Math.max(0, directTotalGrams - directPurgeTotal) * share;
+      modelGrams = mwSingleCopyModelGrams * share * quantity;
+      purgeGrams = (rawPurgePerPlateById.get(filament.id) || 0) * mwPurgeScale * batchPlates;
     } else {
       modelGrams = singlePartPlasticCm3 * share * filament.densityGPerCm3 * quantity;
+      purgeGrams = (rawPurgePerPlateById.get(filament.id) || 0) * batchPlates;
     }
-    // Slicer-exact: only EXTRA purge from merging plates (base purge already inside used_g)
-    const purgeGrams =
-      (purgeGramsPerPlateById.get(filament.id) || 0) * batchPlates * purgeScale;
+
     const wasteGrams = modelGrams * (wasteMultiplier - 1);
     const totalGrams = modelGrams + wasteGrams + purgeGrams;
 
@@ -419,6 +854,8 @@ export function calculateServerQuote(
       if (overallStockStatus === 'ok') overallStockStatus = 'low';
     }
 
+    const includeSwapCounts = !useSlicerExact || slicerExactCarveOut || slicerExactAddMergePurge;
+
     return {
       filamentId: filament.id,
       name: filament.name,
@@ -431,7 +868,7 @@ export function calculateServerQuote(
       totalGrams: roundOneDecimal(totalGrams),
       materialCostTwd: roundMoney(modelCost + purgeCost),
       purgeCostTwd: roundMoney(purgeCost),
-      swapInCount: (swapInCountById.get(filament.id) || 0) * batchPlates,
+      swapInCount: includeSwapCounts ? (swapInCountById.get(filament.id) || 0) * batchPlates : 0,
       stockCheck,
       shortageGrams,
     };
@@ -493,6 +930,17 @@ export function calculateServerQuote(
   }
 
   // Print time estimation
+  const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
+  const effectiveFlowMm3PerSec = Math.max(
+    1.5,
+    pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
+  );
+  // Prime tower extrusion time (per plate)
+  const primeTowerSecondsPerPlate =
+    primeTowerGramsPerPlate > 0
+      ? ((primeTowerGramsPerPlate / avgDensity) * 1000) / effectiveFlowMm3PerSec
+      : 0;
+
   let estimatedPrintHours: number;
   if (useDirectMetrics) {
     // Sliced time already contains one heat-up/leveling overhead per ORIGINAL plate.
@@ -501,38 +949,63 @@ export function calculateServerQuote(
       0.05,
       direct!.printHours - originalPlates * overheadHours
     );
-    const extraSwapHours =
-      useSlicerExact && transitions.length > 0
-        ? (totalTransitionSwaps * pricing.amsSwapSeconds * batchPlates) / 3600
-        : 0;
-    estimatedPrintHours = roundTwoDecimals(
-      Math.max(
-        0.1,
-        pureJobHours * quantity * controlTimeMultiplier +
-          batchPlates * overheadHours +
-          extraSwapHours
-      )
-    );
+
+    if (slicerExactAddMergePurge) {
+      // Consolidated multi-plate job: extra swaps & prime tower added per resulting plate
+      const extraMulticolorHours =
+        ((rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) * batchPlates) / 3600;
+      estimatedPrintHours = roundTwoDecimals(
+        Math.max(
+          0.1,
+          pureJobHours * quantity * controlTimeMultiplier +
+            batchPlates * overheadHours +
+            extraMulticolorHours
+        )
+      );
+    } else if (isMulticolor && savedPurgePlates > 0) {
+      // Same-plate multiple copies: split out per-plate swap & prime-tower time from pureJobHours
+      // so only model extrusion multiplies by quantity while swaps/tower scale by batchPlates.
+      const embeddedPerPlateHours =
+        (rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) / 3600;
+      const embeddedOneJobHours = Math.min(
+        pureJobHours * 0.85,
+        embeddedPerPlateHours * originalPlates
+      );
+      const pureExtrusionOneCopyHours = Math.max(0.03, pureJobHours - embeddedOneJobHours);
+      const perPlateSwapAndTowerHours = embeddedOneJobHours / originalPlates;
+      estimatedPrintHours = roundTwoDecimals(
+        Math.max(
+          0.1,
+          pureExtrusionOneCopyHours * quantity * controlTimeMultiplier +
+            perPlateSwapAndTowerHours * batchPlates +
+            batchPlates * overheadHours
+        )
+      );
+    } else {
+      estimatedPrintHours = roundTwoDecimals(
+        Math.max(
+          0.1,
+          pureJobHours * quantity * controlTimeMultiplier + batchPlates * overheadHours
+        )
+      );
+    }
   } else {
-    const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
     const supportTimeFactor =
       req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
-    const effectiveFlowMm3PerSec = Math.max(
-      1.5,
-      pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
-    );
     const totalExtrudedMm3 = singlePartPlasticCm3 * 1000 * quantity;
     const extrusionSeconds =
       (totalExtrudedMm3 / effectiveFlowMm3PerSec) *
       supportTimeFactor *
       controlTimeMultiplier;
-    const swapSecondsTotal =
-      (transitions.length > 0 ? totalTransitionSwaps : effectiveSwaps) *
-      pricing.amsSwapSeconds *
-      batchPlates;
+    const swapSecondsTotal = rawSwapSecondsPerPlate * batchPlates;
+    const primeTowerSecondsTotal = primeTowerSecondsPerPlate * batchPlates;
     const heatupSecondsTotal = pricing.heatupMinutes * 60 * batchPlates;
     estimatedPrintHours = roundTwoDecimals(
-      Math.max(0.15, (extrusionSeconds + swapSecondsTotal + heatupSecondsTotal) / 3600)
+      Math.max(
+        0.15,
+        (extrusionSeconds + swapSecondsTotal + primeTowerSecondsTotal + heatupSecondsTotal) /
+          3600
+      )
     );
   }
 
@@ -662,11 +1135,16 @@ export function calculateServerQuote(
     purgeWeightGrams: roundOneDecimal(totalPurgeGrams),
     purgeMethod: useSlicerExact
       ? 'slicer_exact'
-      : transitions.length > 0
+      : baselineTransitions.length > 0
       ? 'weighted_transitions'
       : 'none',
-    totalSwaps: totalTransitionSwaps * batchPlates,
+    totalSwaps: baselineSwapsPerPlate * batchPlates,
     primeTowerUsed: needsPrimeTower,
+    primeTowerGrams: needsPrimeTower
+      ? roundOneDecimal(primeTowerGramsPerPlate * batchPlates)
+      : 0,
+    ...(primeTowerFootprintMm ? { primeTowerFootprintMm } : {}),
+    platePackingMode: printSequence,
     platesUsed: batchPlates,
     copiesPerPlate,
     estimatedPrintHours,
