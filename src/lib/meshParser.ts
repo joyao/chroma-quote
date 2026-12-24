@@ -69,7 +69,16 @@ export interface ParsedModel {
     dimensionsMm: { x: number; y: number; z: number };
   };
   slicerMetadata?: Slicer3mfMetadata;
+  /** Per-AMS-slot filament colors saved in a Bambu Studio project (Metadata/project_settings.config) */
+  projectFilaments?: ProjectFilamentSlot[];
   zipContext?: ZipArchiveContext;
+}
+
+export interface ProjectFilamentSlot {
+  /** 0-based AMS slot / extruder index */
+  slotIndex: number;
+  colorHex: string;
+  type: string;
 }
 
 interface RawComponentMesh {
@@ -1244,22 +1253,44 @@ async function parse3mfBuffer(
         { detectedOnly: true }
       );
   const slicerMetadata = await extractBambu3mfMetadata(zip, domParser);
-  if (slicerMetadata) {
-    const settingsPath = Object.keys(zip.files).find((f) =>
-      f.toLowerCase().endsWith('metadata/project_settings.config')
-    );
-    if (settingsPath) {
-      try {
-        const settings = JSON.parse(await zip.files[settingsPath].async('text')) as {
-          print_sequence?: string;
-        };
+
+  // Bambu project settings: per-AMS-slot filament colors/types + print sequence (present even if not sliced)
+  const settingsPath = Object.keys(zip.files).find((f) =>
+    f.toLowerCase().endsWith('metadata/project_settings.config')
+  );
+  if (settingsPath) {
+    try {
+      const settings = JSON.parse(await zip.files[settingsPath].async('text')) as {
+        print_sequence?: string;
+        filament_colour?: string[] | string;
+        filament_type?: string[] | string;
+      };
+      const toList = (v: string[] | string | undefined) =>
+        Array.isArray(v) ? v : typeof v === 'string' ? v.split(';') : [];
+      const colours = toList(settings.filament_colour);
+      const types = toList(settings.filament_type);
+      const slots: ProjectFilamentSlot[] = [];
+      colours.forEach((raw, idx) => {
+        const cleaned = String(raw || '').trim().replace(/^#/, '');
+        if (!/^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(cleaned)) return;
+        slots.push({
+          slotIndex: idx,
+          colorHex: `#${cleaned.slice(0, 6).toUpperCase()}`,
+          type: String(types[idx] || types[0] || 'PLA').toUpperCase(),
+        });
+      });
+      if (slots.length > 0) parsedModel.projectFilaments = slots;
+
+      if (slicerMetadata) {
         const seq = String(settings.print_sequence || '').toLowerCase();
         if (seq.includes('object')) slicerMetadata.printSequence = 'by_object';
         else if (seq.includes('layer')) slicerMetadata.printSequence = 'by_layer';
-      } catch {
-        // ignore malformed settings
       }
+    } catch {
+      // ignore malformed settings
     }
+  }
+  if (slicerMetadata) {
     parsedModel.slicerMetadata = slicerMetadata;
   }
   return parsedModel;

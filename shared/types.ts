@@ -259,7 +259,37 @@ export interface QuoteRequest {
   selectedExtraFeeIds: string[];
   selectedControls?: Record<string, string | boolean>;
   directMetrics?: DirectSlicerMetrics;
+  /** Optional promo / coupon code; validated server-side only */
+  couponCode?: string;
 }
+
+export type CouponDiscountMode = 'percent' | 'fixed';
+
+/** Private coupon definition (admin only, never exposed in the public catalog) */
+export interface AdminCoupon {
+  id: string;
+  code: string;
+  label: string;
+  labelZh: string;
+  mode: CouponDiscountMode;
+  /** percent: 0-100; fixed: NT$ amount off the order */
+  value: number;
+  minOrderTwd: number;
+  maxDiscountTwd?: number | null;
+  /** ISO date (YYYY-MM-DD or full ISO); null = never expires */
+  expiresAt?: string | null;
+  enabled: boolean;
+  notes: string;
+}
+
+export interface AppliedCoupon {
+  code: string;
+  label: string;
+  labelZh: string;
+  discountTwd: number;
+}
+
+export type CouponStatus = 'applied' | 'invalid' | 'min_order_not_met' | 'expired';
 
 export interface PerColorUsage {
   filamentId: string;
@@ -299,6 +329,9 @@ export interface QuoteBreakdown {
   profitMarginTwd: number;
   subtotalBeforeMinTwd: number;
   minOrderApplied: boolean;
+  /** Total before coupon discount (only set when a coupon is applied) */
+  subtotalBeforeDiscountTwd?: number;
+  discountTwd?: number;
   totalTwd: number;
   unitPriceTwd: number;
 }
@@ -320,6 +353,10 @@ export interface QuoteResponse {
   perColorUsage: PerColorUsage[];
   appliedExtraFees: AppliedExtraFee[];
   breakdown: QuoteBreakdown;
+  appliedCoupon?: AppliedCoupon;
+  couponStatus?: CouponStatus;
+  /** Minimum order required by the coupon (when status is min_order_not_met) */
+  couponMinOrderTwd?: number;
   showDetailedBreakdown: boolean;
   overallStockStatus: 'ok' | 'low' | 'insufficient';
   currency: 'TWD';
@@ -331,4 +368,5 @@ export interface AdminDataResponse {
   extraFees: AdminExtraFee[];
   providerControls: AdminProviderControl[];
   printedItems: AdminPrintedItem[];
+  coupons: AdminCoupon[];
 }

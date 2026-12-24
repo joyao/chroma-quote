@@ -1,8 +1,10 @@
 import type {
+  AdminCoupon,
   AdminExtraFee,
   AdminFilament,
   AdminPrintedItem,
   AdminProviderControl,
+  AppliedCoupon,
   AppliedExtraFee,
   PerColorUsage,
   PricingConfig,
@@ -170,7 +172,8 @@ export function calculateServerQuote(
   filaments: AdminFilament[],
   pricing: PricingConfig,
   extraFees: AdminExtraFee[],
-  providerControls: AdminProviderControl[] = []
+  providerControls: AdminProviderControl[] = [],
+  coupons: AdminCoupon[] = []
 ): QuoteResponse {
   const scale = Math.max(0.1, Math.min(5, (req.scalePercent || 100) / 100));
   const quantity = Math.max(1, Math.min(200, Math.round(req.quantity || 1)));
@@ -602,9 +605,12 @@ export function calculateServerQuote(
 
   const subtotalBeforeMinTwd = roundMoney(costWithBuffer + profitMarginRaw);
   const minOrderApplied = subtotalBeforeMinTwd < pricing.minOrderPriceTwd;
-  const totalTwd = minOrderApplied
+  const totalBeforeDiscountTwd = minOrderApplied
     ? roundMoney(pricing.minOrderPriceTwd)
     : subtotalBeforeMinTwd;
+  const couponResult = evaluateCoupon(req.couponCode, totalBeforeDiscountTwd, coupons);
+  const discountTwd = couponResult.appliedCoupon?.discountTwd ?? 0;
+  const totalTwd = roundMoney(Math.max(0, totalBeforeDiscountTwd - discountTwd));
   const unitPriceTwd = roundMoney(totalTwd / quantity);
 
   return {
@@ -637,11 +643,61 @@ export function calculateServerQuote(
       profitMarginTwd: roundMoney(profitMarginRaw),
       subtotalBeforeMinTwd,
       minOrderApplied,
+      ...(discountTwd > 0
+        ? { subtotalBeforeDiscountTwd: totalBeforeDiscountTwd, discountTwd }
+        : {}),
       totalTwd,
       unitPriceTwd,
     },
+    ...couponResult.fields,
     showDetailedBreakdown: pricing.showDetailedBreakdown,
     overallStockStatus,
     currency: pricing.currency,
   };
+}
+
+function couponExpired(expiresAt: string | null | undefined, now: Date): boolean {
+  if (!expiresAt) return false;
+  const trimmed = expiresAt.trim();
+  if (!trimmed) return false;
+  // Date-only values are valid through the end of that day (UTC+8 / Taiwan time).
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T23:59:59+08:00` : trimmed;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) && ts < now.getTime();
+}
+
+/** Validate a coupon code against the private coupon list (case-insensitive). */
+export function evaluateCoupon(
+  code: string | undefined,
+  totalTwd: number,
+  coupons: AdminCoupon[],
+  now: Date = new Date()
+): {
+  appliedCoupon?: AppliedCoupon;
+  fields: Pick<QuoteResponse, 'appliedCoupon' | 'couponStatus' | 'couponMinOrderTwd'>;
+} {
+  const normalized = (code || '').trim().toUpperCase();
+  if (!normalized) return { fields: {} };
+  const coupon = coupons.find((c) => c.enabled && c.code.trim().toUpperCase() === normalized);
+  if (!coupon) return { fields: { couponStatus: 'invalid' } };
+  if (couponExpired(coupon.expiresAt, now)) return { fields: { couponStatus: 'expired' } };
+  const minOrder = Math.max(0, Number(coupon.minOrderTwd) || 0);
+  if (totalTwd < minOrder) {
+    return { fields: { couponStatus: 'min_order_not_met', couponMinOrderTwd: minOrder } };
+  }
+  const value = Math.max(0, Number(coupon.value) || 0);
+  let discount =
+    coupon.mode === 'percent' ? (totalTwd * Math.min(100, value)) / 100 : value;
+  if (coupon.mode === 'percent' && coupon.maxDiscountTwd != null && coupon.maxDiscountTwd > 0) {
+    discount = Math.min(discount, coupon.maxDiscountTwd);
+  }
+  discount = roundMoney(Math.max(0, Math.min(totalTwd, discount)));
+  if (discount <= 0) return { fields: { couponStatus: 'invalid' } };
+  const appliedCoupon: AppliedCoupon = {
+    code: coupon.code.trim().toUpperCase(),
+    label: coupon.label,
+    labelZh: coupon.labelZh,
+    discountTwd: discount,
+  };
+  return { appliedCoupon, fields: { appliedCoupon, couponStatus: 'applied' } };
 }

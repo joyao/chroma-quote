@@ -8,6 +8,7 @@ import {
   parseMakerWorldUrl,
 } from '../../shared/makerworld';
 import {
+  DEFAULT_COUPONS,
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
@@ -15,6 +16,7 @@ import {
   DEFAULT_PROVIDER_CONTROLS,
 } from '../../shared/defaultData';
 import type {
+  AdminCoupon,
   AdminExtraFee,
   AdminFilament,
   AdminPrintedItem,
@@ -293,6 +295,39 @@ function mapPrintedItemRow(row: PrintedItemRow): AdminPrintedItem {
   };
 }
 
+interface CouponRow {
+  id: string;
+  code: string;
+  label: string;
+  label_zh: string;
+  mode: string;
+  value: number;
+  min_order_twd: number;
+  max_discount_twd: number | null;
+  expires_at: string | null;
+  enabled: number;
+  notes: string;
+}
+
+function mapCouponRow(row: CouponRow): AdminCoupon {
+  return {
+    id: row.id,
+    code: String(row.code || '').toUpperCase(),
+    label: row.label || row.code,
+    labelZh: row.label_zh || row.label || row.code,
+    mode: row.mode === 'fixed' ? 'fixed' : 'percent',
+    value: Number(row.value || 0),
+    minOrderTwd: Number(row.min_order_twd || 0),
+    maxDiscountTwd:
+      row.max_discount_twd === null || row.max_discount_twd === undefined
+        ? null
+        : Number(row.max_discount_twd),
+    expiresAt: row.expires_at || null,
+    enabled: Boolean(row.enabled),
+    notes: row.notes || '',
+  };
+}
+
 async function loadState(db: D1DatabaseLike) {
   const [filamentsRes, pricingRes, feesRes] = await Promise.all([
     db
@@ -326,6 +361,18 @@ async function loadState(db: D1DatabaseLike) {
     printedItems = DEFAULT_PRINTED_ITEMS;
   }
 
+  // Coupons: use the table as-is (an empty table means "no coupons"); fall back only if the
+  // migration has not been applied yet.
+  let coupons: AdminCoupon[] = DEFAULT_COUPONS;
+  try {
+    const couponsRes = await db
+      .prepare('SELECT * FROM coupons ORDER BY enabled DESC, code ASC')
+      .all<CouponRow>();
+    coupons = (couponsRes.results || []).map(mapCouponRow);
+  } catch {
+    coupons = DEFAULT_COUPONS;
+  }
+
   const filaments =
     filamentsRes.results && filamentsRes.results.length > 0
       ? filamentsRes.results.map(mapFilamentRow)
@@ -338,7 +385,7 @@ async function loadState(db: D1DatabaseLike) {
       ? feesRes.results.map(mapExtraFeeRow)
       : DEFAULT_EXTRA_FEES;
 
-  return { filaments, pricing, extraFees, providerControls, printedItems };
+  return { filaments, pricing, extraFees, providerControls, printedItems, coupons };
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -530,13 +577,14 @@ export default {
           return jsonResponse({ error: 'Invalid quote geometry payload' }, 400, request, env);
         }
 
-        const { filaments, pricing, extraFees, providerControls } = await loadState(env.DB);
+        const { filaments, pricing, extraFees, providerControls, coupons } = await loadState(env.DB);
         const quote = calculateServerQuote(
           body,
           filaments,
           pricing,
           extraFees,
-          providerControls
+          providerControls,
+          coupons
         );
         return jsonResponse(quote, 200, request, env);
       }
@@ -868,6 +916,73 @@ export default {
         if (path.startsWith('/api/admin/printed-items/') && request.method === 'DELETE') {
           const id = decodeURIComponent(path.replace('/api/admin/printed-items/', ''));
           await env.DB.prepare('DELETE FROM printed_items WHERE id = ?').bind(id).run();
+          const state = await loadState(env.DB);
+          return jsonResponse(state, 200, request, env);
+        }
+
+        if (path === '/api/admin/coupons' && request.method === 'POST') {
+          const c = (await request.json()) as AdminCoupon;
+          const code = String(c.code || '')
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9_-]/g, '');
+          if (!code) {
+            return jsonResponse({ error: 'Coupon code is required' }, 400, request, env);
+          }
+          const id =
+            c.id?.trim() ||
+            `coupon-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+          const mode = c.mode === 'fixed' ? 'fixed' : 'percent';
+          let value = Math.max(0, Number(c.value || 0));
+          if (mode === 'percent') value = Math.min(100, value);
+          const maxDiscount =
+            c.maxDiscountTwd === null || c.maxDiscountTwd === undefined || Number(c.maxDiscountTwd) <= 0
+              ? null
+              : Number(c.maxDiscountTwd);
+          const existing = await env.DB.prepare('SELECT id FROM coupons WHERE code = ? AND id != ?')
+            .bind(code, id)
+            .first<{ id: string }>();
+          if (existing) {
+            return jsonResponse({ error: `Coupon code ${code} already exists` }, 409, request, env);
+          }
+          await env.DB.prepare(
+            `INSERT INTO coupons (
+              id, code, label, label_zh, mode, value, min_order_twd, max_discount_twd,
+              expires_at, enabled, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              code=excluded.code,
+              label=excluded.label,
+              label_zh=excluded.label_zh,
+              mode=excluded.mode,
+              value=excluded.value,
+              min_order_twd=excluded.min_order_twd,
+              max_discount_twd=excluded.max_discount_twd,
+              expires_at=excluded.expires_at,
+              enabled=excluded.enabled,
+              notes=excluded.notes`
+          )
+            .bind(
+              id,
+              code,
+              c.label || code,
+              c.labelZh || c.label || code,
+              mode,
+              value,
+              Math.max(0, Number(c.minOrderTwd || 0)),
+              maxDiscount,
+              c.expiresAt ? String(c.expiresAt).trim() || null : null,
+              c.enabled ? 1 : 0,
+              c.notes || ''
+            )
+            .run();
+          const state = await loadState(env.DB);
+          return jsonResponse(state, 200, request, env);
+        }
+
+        if (path.startsWith('/api/admin/coupons/') && request.method === 'DELETE') {
+          const id = decodeURIComponent(path.replace('/api/admin/coupons/', ''));
+          await env.DB.prepare('DELETE FROM coupons WHERE id = ?').bind(id).run();
           const state = await loadState(env.DB);
           return jsonResponse(state, 200, request, env);
         }

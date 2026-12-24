@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AdminCoupon,
   AdminDataResponse,
   AdminExtraFee,
   AdminFilament,
@@ -26,6 +27,7 @@ import type {
 } from '../../shared/types';
 import {
   adminLogin,
+  deleteAdminCoupon,
   deleteAdminExtraFee,
   deleteAdminFilament,
   deleteAdminPrintedItem,
@@ -34,6 +36,7 @@ import {
   getStoredAdminToken,
   saveAdminPricing,
   setStoredAdminToken,
+  upsertAdminCoupon,
   upsertAdminExtraFee,
   upsertAdminFilament,
   upsertAdminPrintedItem,
@@ -47,7 +50,7 @@ interface AdminViewProps {
   onDataUpdated: () => Promise<void>;
 }
 
-type AdminTab = 'filaments' | 'stock' | 'pricing' | 'controls' | 'fees';
+type AdminTab = 'filaments' | 'stock' | 'pricing' | 'controls' | 'fees' | 'coupons';
 
 const EMPTY_FILAMENT: AdminFilament = {
   id: '',
@@ -85,6 +88,20 @@ const EMPTY_PRINTED_ITEM: AdminPrintedItem = {
   description: '',
   descriptionZh: '',
   active: true,
+  notes: '',
+};
+
+const EMPTY_COUPON: AdminCoupon = {
+  id: '',
+  code: '',
+  label: '',
+  labelZh: '',
+  mode: 'percent',
+  value: 10,
+  minOrderTwd: 0,
+  maxDiscountTwd: null,
+  expiresAt: null,
+  enabled: true,
   notes: '',
 };
 
@@ -151,6 +168,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [editingFilament, setEditingFilament] = useState<AdminFilament | null>(null);
   const [editingPrinted, setEditingPrinted] = useState<AdminPrintedItem | null>(null);
   const [editingFee, setEditingFee] = useState<AdminExtraFee | null>(null);
+  const [editingCoupon, setEditingCoupon] = useState<AdminCoupon | null>(null);
+  const [couponError, setCouponError] = useState<string | null>(null);
   const [editingControl, setEditingControl] = useState<AdminProviderControl | null>(null);
   const [pricingDraft, setPricingDraft] = useState<PricingConfig | null>(null);
 
@@ -297,6 +316,48 @@ export const AdminView: React.FC<AdminViewProps> = ({
       const next = await deleteAdminPrintedItem(id);
       setAdminData(next);
       await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSaveCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCoupon || !editingCoupon.code.trim()) return;
+    setLoading(true);
+    setCouponError(null);
+    try {
+      const next = await upsertAdminCoupon({
+        ...editingCoupon,
+        code: editingCoupon.code.trim().toUpperCase(),
+      });
+      setAdminData(next);
+      setEditingCoupon(null);
+      showToast(t.savedToast);
+    } catch (err) {
+      setCouponError(err instanceof Error ? err.message : 'Save failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleCoupon = async (coupon: AdminCoupon) => {
+    setLoading(true);
+    try {
+      const next = await upsertAdminCoupon({ ...coupon, enabled: !coupon.enabled });
+      setAdminData(next);
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteCoupon = async (id: string) => {
+    setLoading(true);
+    try {
+      const next = await deleteAdminCoupon(id);
+      setAdminData(next);
       showToast(t.savedToast);
     } finally {
       setLoading(false);
@@ -578,7 +639,268 @@ export const AdminView: React.FC<AdminViewProps> = ({
         >
           {t.tabExtraFees} ({adminData?.extraFees.length ?? 0})
         </button>
+        <button
+          type="button"
+          id="admin-tab-coupons"
+          className={`admin-tab ${activeTab === 'coupons' ? 'active' : ''}`}
+          onClick={() => setActiveTab('coupons')}
+        >
+          {t.tabCoupons} ({adminData?.coupons?.length ?? 0})
+        </button>
       </div>
+
+      {/* TAB: Coupons / Promo Codes (private; validated server-side in /api/quote) */}
+      {activeTab === 'coupons' && adminData && (
+        <div className="surface-card card-section">
+          <div className="section-heading">
+            <span>{t.tabCoupons}</span>
+            <button
+              type="button"
+              id="btn-add-coupon"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                setCouponError(null);
+                setEditingCoupon({ ...EMPTY_COUPON });
+              }}
+            >
+              <Plus size={14} />
+              <span>{t.addCouponBtn}</span>
+            </button>
+          </div>
+          <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--ink-muted)', lineHeight: 1.5 }}>
+            {t.couponAdminHint}
+          </p>
+
+          {editingCoupon && (
+            <form className="editor-panel" id="coupon-editor" onSubmit={handleSaveCoupon}>
+              <div className="form-grid-3" style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label className="field-label">{t.couponCodeField}</label>
+                  <input
+                    id="input-admin-coupon-code"
+                    className="input mono"
+                    required
+                    maxLength={32}
+                    placeholder="SPRING20"
+                    value={editingCoupon.code}
+                    onChange={(e) =>
+                      setEditingCoupon({
+                        ...editingCoupon,
+                        code: e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+                      })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">Label (EN)</label>
+                  <input
+                    className="input"
+                    value={editingCoupon.label}
+                    onChange={(e) => setEditingCoupon({ ...editingCoupon, label: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">顯示名稱 (繁體中文)</label>
+                  <input
+                    className="input"
+                    value={editingCoupon.labelZh}
+                    onChange={(e) => setEditingCoupon({ ...editingCoupon, labelZh: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">{t.couponModeField}</label>
+                  <select
+                    className="select"
+                    value={editingCoupon.mode}
+                    onChange={(e) =>
+                      setEditingCoupon({
+                        ...editingCoupon,
+                        mode: e.target.value === 'fixed' ? 'fixed' : 'percent',
+                      })
+                    }
+                  >
+                    <option value="percent">{t.couponModePercent}</option>
+                    <option value="fixed">{t.couponModeFixed}</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field-label">
+                    {editingCoupon.mode === 'percent' ? t.couponValuePercent : t.couponValueFixed}
+                  </label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    max={editingCoupon.mode === 'percent' ? 100 : undefined}
+                    step="1"
+                    value={editingCoupon.value}
+                    onChange={(e) => setEditingCoupon({ ...editingCoupon, value: Number(e.target.value) })}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">{t.couponMinOrderField}</label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    value={editingCoupon.minOrderTwd}
+                    onChange={(e) =>
+                      setEditingCoupon({ ...editingCoupon, minOrderTwd: Number(e.target.value) })
+                    }
+                  />
+                </div>
+                {editingCoupon.mode === 'percent' && (
+                  <div className="field">
+                    <label className="field-label">{t.couponMaxDiscountField}</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      placeholder="—"
+                      value={editingCoupon.maxDiscountTwd ?? ''}
+                      onChange={(e) =>
+                        setEditingCoupon({
+                          ...editingCoupon,
+                          maxDiscountTwd: e.target.value ? Number(e.target.value) : null,
+                        })
+                      }
+                    />
+                  </div>
+                )}
+                <div className="field">
+                  <label className="field-label">{t.couponExpiresField}</label>
+                  <input
+                    className="input mono"
+                    type="date"
+                    value={(editingCoupon.expiresAt || '').slice(0, 10)}
+                    onChange={(e) =>
+                      setEditingCoupon({ ...editingCoupon, expiresAt: e.target.value || null })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">Notes</label>
+                  <input
+                    className="input"
+                    value={editingCoupon.notes}
+                    onChange={(e) => setEditingCoupon({ ...editingCoupon, notes: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              {couponError && (
+                <div className="stock-banner insufficient" style={{ marginBottom: 10 }}>
+                  <span>{couponError}</span>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={editingCoupon.enabled}
+                    onChange={(e) => setEditingCoupon({ ...editingCoupon, enabled: e.target.checked })}
+                  />
+                  <span>Enabled</span>
+                </label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setEditingCoupon(null)}
+                  >
+                    {t.cancelBtn}
+                  </button>
+                  <button
+                    type="submit"
+                    id="btn-save-coupon"
+                    className="btn btn-dark btn-sm"
+                    disabled={loading}
+                  >
+                    <Save size={14} />
+                    <span>{t.saveChanges}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          <div className="admin-table-wrap">
+            <table className="admin-table" id="admin-coupon-table">
+              <thead>
+                <tr>
+                  <th>{t.couponCodeField}</th>
+                  <th>{t.couponDiscountCol}</th>
+                  <th>{t.couponMinOrderField}</th>
+                  <th>{t.couponExpiresField}</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(adminData.coupons || []).length === 0 && (
+                  <tr>
+                    <td colSpan={6} style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
+                      {t.couponEmpty}
+                    </td>
+                  </tr>
+                )}
+                {(adminData.coupons || []).map((c) => (
+                  <tr key={c.id}>
+                    <td data-label={t.couponCodeField} className="cell-primary">
+                      <div className="coupon-admin-code">{c.code}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                        {locale === 'zh-TW' ? c.labelZh : c.label}
+                      </div>
+                    </td>
+                    <td data-label={t.couponDiscountCol} className="mono">
+                      {c.mode === 'percent'
+                        ? `${c.value}%${c.maxDiscountTwd ? ` (≤ ${formatTwd(c.maxDiscountTwd)})` : ''}`
+                        : `-${formatTwd(c.value)}`}
+                    </td>
+                    <td data-label={t.couponMinOrderField} className="mono">
+                      {c.minOrderTwd > 0 ? formatTwd(c.minOrderTwd) : '—'}
+                    </td>
+                    <td data-label={t.couponExpiresField} className="mono">
+                      {c.expiresAt ? c.expiresAt.slice(0, 10) : t.couponNoExpiry}
+                    </td>
+                    <td data-label="Status">
+                      <button
+                        type="button"
+                        className={`badge ${c.enabled ? 'badge-ok' : 'badge-neutral'}`}
+                        style={{ border: 'none', cursor: 'pointer' }}
+                        onClick={() => handleToggleCoupon(c)}
+                        title="Toggle"
+                      >
+                        {c.enabled ? 'Enabled' : 'Disabled'}
+                      </button>
+                    </td>
+                    <td data-label="Actions" className="cell-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          setCouponError(null);
+                          setEditingCoupon({ ...c });
+                        }}
+                      >
+                        <Edit3 size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger-ghost btn-sm"
+                        onClick={() => handleDeleteCoupon(c.id)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: Filaments & Spools */}
       {activeTab === 'filaments' && adminData && (

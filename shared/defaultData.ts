@@ -1,4 +1,5 @@
 import type {
+  AdminCoupon,
   AdminExtraFee,
   AdminFilament,
   AdminPrintedItem,
@@ -493,3 +494,32 @@ export const DEFAULT_PRINTED_ITEMS: AdminPrintedItem[] = [
   },
 ];
 
+/** Demo promo codes (mirrors worker/migrations/0006_coupons.sql) */
+export const DEFAULT_COUPONS: AdminCoupon[] = [
+  {
+    id: 'coupon-welcome10',
+    code: 'WELCOME10',
+    label: 'New Customer 10% Off',
+    labelZh: '首購 9 折優惠',
+    mode: 'percent',
+    value: 10,
+    minOrderTwd: 150,
+    maxDiscountTwd: 150,
+    expiresAt: null,
+    enabled: true,
+    notes: 'Default public welcome promo (capped at NT$150)',
+  },
+  {
+    id: 'coupon-friend50',
+    code: 'FRIEND50',
+    label: 'Friend Referral NT$50 Off',
+    labelZh: '好友推薦現折 NT$50',
+    mode: 'fixed',
+    value: 50,
+    minOrderTwd: 250,
+    maxDiscountTwd: null,
+    expiresAt: null,
+    enabled: true,
+    notes: 'Fixed NT$50 discount for orders >= NT$250',
+  },
+];

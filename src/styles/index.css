@@ -2079,3 +2079,76 @@ textarea {
   line-height: 1.5;
   color: var(--ink-secondary);
 }
+
+/* ---------- Promo / coupon code ---------- */
+.quote-original-price {
+  font-size: 14px;
+  color: #a1a1aa;
+  text-decoration: line-through;
+  margin-top: 4px;
+}
+
+.coupon-box {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+}
+
+.coupon-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.coupon-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  letter-spacing: 0.06em;
+}
+
+.coupon-row .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.coupon-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.coupon-status svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.coupon-status.ok {
+  color: var(--ok);
+}
+
+.coupon-status.error {
+  color: var(--danger);
+}
+
+.breakdown-discount-row td {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.mobile-quote-dock-discount {
+  font-size: 11px;
+  font-weight: 500;
+  color: #4ade80;
+}
+
+/* Admin coupon table */
+.coupon-admin-code {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}

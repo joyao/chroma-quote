@@ -14,6 +14,7 @@ import {
   Plus,
   Printer,
   Share2,
+  Tag,
   SlidersHorizontal,
   Trash2,
   Receipt,
@@ -192,43 +193,105 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }
   }, []);
 
-  // Auto-match personal filament colors when a Bambu/MakerWorld .3mf with slice_info.config is uploaded
-  useEffect(() => {
-    const meta = model?.slicerMetadata;
-    if (!model || !meta) return;
-    const signature = `${model.fileName}:${meta.totalWeightGrams}:${meta.totalPrintSeconds}`;
-    if (lastMatched3mfRef.current === signature) return;
-    lastMatched3mfRef.current = signature;
-    setUseExact3mfData(true);
+  // Map every AMS slot color saved in a Bambu / MakerWorld .3mf to the closest catalog filament.
+  // Sources: slice_info.config (sliced, with grams) → falls back to project_settings filament_colour.
+  const slotFilamentInfo = useMemo(() => {
+    if (!model || catalog.filaments.length === 0) return null;
+    const meta = model.slicerMetadata;
+    const project = model.projectFilaments || [];
+    const slots = new Map<number, { colorHex: string; type: string; usedGrams: number }>();
 
-    if (meta.filaments.length > 0 && catalog.filaments.length > 0) {
-      const topFilaments = meta.filaments.slice(0, 4);
-      const totalUsed =
-        topFilaments.reduce((acc, f) => acc + f.usedGrams, 0) || 1;
-      const usedIds = new Set<string>();
-      const matchedColors: ColorAllocationInput[] = [];
-
-      for (const sf of topFilaments) {
-        const match = matchClosestFilament(
-          sf.colorHex,
-          sf.type,
-          catalog.filaments,
-          usedIds
-        );
-        if (match) {
-          usedIds.add(match.id);
-          matchedColors.push({
-            filamentId: match.id,
-            sharePercent: Math.max(5, Math.round((sf.usedGrams / totalUsed) * 100)),
-          });
-        }
-      }
-
-      if (matchedColors.length > 0) {
-        onChangeColors(matchedColors);
+    if (meta && meta.filaments.length > 0) {
+      for (const sf of meta.filaments) {
+        const idx = parseInt(sf.slotId, 10) - 1;
+        if (!Number.isFinite(idx) || idx < 0) continue;
+        const prev = slots.get(idx);
+        slots.set(idx, {
+          colorHex: sf.colorHex,
+          type: sf.type,
+          usedGrams: (prev?.usedGrams || 0) + sf.usedGrams,
+        });
       }
     }
-  }, [model, catalog.filaments, onChangeColors]);
+    if (slots.size === 0 && project.length > 0) {
+      // Not sliced: only slots actually referenced by objects/parts (or slot 1)
+      const referenced = new Set<number>(
+        (model.components || [])
+          .map((c) => c.defaultSlotIndex)
+          .filter((v): v is number => v !== undefined)
+      );
+      if (referenced.size === 0) referenced.add(0);
+      for (const p of project) {
+        if (referenced.has(p.slotIndex)) {
+          slots.set(p.slotIndex, { colorHex: p.colorHex, type: p.type, usedGrams: 0 });
+        }
+      }
+    }
+    if (slots.size === 0) return null;
+
+    const map: Record<number, string> = {};
+    const byHex = new Map<string, string>();
+    const usedIds = new Set<string>();
+    // Match heavier slots first so the main color gets the best catalog match
+    const ordered = Array.from(slots.entries()).sort((a, b) => b[1].usedGrams - a[1].usedGrams);
+    for (const [idx, s] of ordered) {
+      const hexKey = s.colorHex.toUpperCase();
+      const existing = byHex.get(hexKey);
+      if (existing) {
+        map[idx] = existing;
+        continue;
+      }
+      const match = matchClosestFilament(s.colorHex, s.type, catalog.filaments, usedIds);
+      if (match) {
+        usedIds.add(match.id);
+        byHex.set(hexKey, match.id);
+        map[idx] = match.id;
+      }
+    }
+    return { map, slots: ordered };
+  }, [model, catalog.filaments]);
+
+  const slotMapKey = slotFilamentInfo ? JSON.stringify(slotFilamentInfo.map) : '';
+
+  const applyFileSlotColors = () => {
+    if (!slotFilamentInfo) return;
+    const grams = new Map<string, number>();
+    for (const [idx, s] of slotFilamentInfo.slots) {
+      const fid = slotFilamentInfo.map[idx];
+      if (fid) grams.set(fid, (grams.get(fid) || 0) + Math.max(1, s.usedGrams));
+    }
+    const total = Array.from(grams.values()).reduce((a, b) => a + b, 0) || 1;
+    const next: ColorAllocationInput[] = Array.from(grams.entries())
+      .slice(0, 4)
+      .map(([filamentId, g]) => ({
+        filamentId,
+        sharePercent: Math.max(5, Math.round((g / total) * 100)),
+      }));
+    if (next.length > 0) onChangeColors(next);
+
+    if (model?.components && model.components.length > 1) {
+      setComponentColorMap((prev) => {
+        const updated = { ...prev };
+        for (const comp of model.components!) {
+          const fid = slotFilamentInfo.map[comp.defaultSlotIndex ?? 0];
+          if (fid) updated[comp.id] = fid;
+        }
+        return updated;
+      });
+    }
+  };
+
+  // Use the .3mf's own filament colors as the default colors when a file is loaded
+  useEffect(() => {
+    if (!model || !slotFilamentInfo) return;
+    const meta = model.slicerMetadata;
+    const signature = `${model.fileName}:${meta?.totalWeightGrams ?? ''}:${slotMapKey}`;
+    if (lastMatched3mfRef.current === signature) return;
+    lastMatched3mfRef.current = signature;
+    if (meta) setUseExact3mfData(true);
+    applyFileSlotColors();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model?.fileName, slotMapKey]);
 
   const selectControls = useMemo(
     () => (catalog.providerControls || []).filter((c) => c.type === 'select'),
@@ -258,6 +321,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [quoting, setQuoting] = useState(false);
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCouponCode, setAppliedCouponCode] = useState('');
 
   const filamentById = useMemo(
     () => new Map(catalog.filaments.map((f) => [f.id, f])),
@@ -297,6 +362,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
     const nextMap: Record<string, string> = {};
     model.components.forEach((comp, idx) => {
+      // Prefer the color saved in the .3mf for this object/part's AMS slot
+      const fromFile = slotFilamentInfo?.map[comp.defaultSlotIndex ?? 0];
+      if (fromFile) {
+        nextMap[comp.id] = fromFile;
+        return;
+      }
       const slot =
         comp.defaultSlotIndex !== undefined
           ? comp.defaultSlotIndex
@@ -307,7 +378,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     setActiveComponentId(model.components[0].id);
     setMulticolorMode('component');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.fileName, model?.componentHierarchy, model?.components?.length]);
+  }, [model?.fileName, model?.componentHierarchy, model?.components?.length, slotMapKey]);
 
   const resolvedSelectedFilaments = useMemo(() => {
     const resolved: Array<{ filament: PublicFilament; sharePercent: number }> = [];
@@ -601,6 +672,17 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               const comp = model.components.find((c) => c.defaultSlotIndex === slotIdx);
               if (comp) filId = resolvedComponentFilaments[comp.id]?.id;
             }
+            if (!filId && slotFilamentInfo) {
+              // Keep the file's slot→color default unless the customer swapped that color
+              const fileFid = slotFilamentInfo.map[slotIdx];
+              const distinctFileIds: string[] = [];
+              for (const [i] of slotFilamentInfo.slots) {
+                const f = slotFilamentInfo.map[i];
+                if (f && !distinctFileIds.includes(f)) distinctFileIds.push(f);
+              }
+              if (fileFid && colors.some((c) => c.filamentId === fileFid)) filId = fileFid;
+              else if (fileFid) filId = colors[distinctFileIds.indexOf(fileFid)]?.filamentId;
+            }
             if (!filId) filId = colors[idx]?.filamentId || colors[0]?.filamentId;
             if (filId) grams.set(filId, (grams.get(filId) || 0) + sf.usedGrams);
           });
@@ -676,6 +758,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
           ...(directMetrics ? { directMetrics } : {}),
+          ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {}),
         });
         if (!cancelled) setQuote(res);
       } catch (err) {
@@ -713,11 +796,42 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     colors,
     plateConsolidation,
     consolidationActive,
+    slotFilamentInfo,
     partLayerSwapInfo,
     colorChanges,
     selectedExtraFeeIds,
     effectiveSelectedControls,
+    appliedCouponCode,
   ]);
+
+  const handleApplyCoupon = () => {
+    const code = couponInput.trim().toUpperCase();
+    setCouponInput(code);
+    setAppliedCouponCode(code);
+  };
+
+  const handleRemoveCoupon = () => {
+    setCouponInput('');
+    setAppliedCouponCode('');
+  };
+
+  const couponStatusMessage = (() => {
+    if (!quote || !appliedCouponCode || !quote.couponStatus) return null;
+    switch (quote.couponStatus) {
+      case 'applied':
+        return quote.appliedCoupon
+          ? t.couponApplied
+              .replace('{label}', locale === 'zh-TW' ? quote.appliedCoupon.labelZh : quote.appliedCoupon.label)
+              .replace('{amount}', formatTwd(quote.appliedCoupon.discountTwd))
+          : null;
+      case 'expired':
+        return t.couponExpired;
+      case 'min_order_not_met':
+        return t.couponMinOrder.replace('{amount}', formatTwd(quote.couponMinOrderTwd ?? 0));
+      default:
+        return t.couponInvalid;
+    }
+  })();
 
   const handleChangeComponentFilament = (componentId: string, filamentId: string) => {
     setComponentColorMap((prev) => ({ ...prev, [componentId]: filamentId }));
@@ -829,6 +943,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             `預估工時：${formatDuration(quote.estimatedPrintHours, locale)}`,
             extraLines ? `附加處理項目：\n${extraLines}` : null,
             `──────────────`,
+            quote.appliedCoupon
+              ? `原價：${formatTwd(quote.breakdown.subtotalBeforeDiscountTwd ?? quote.breakdown.totalTwd)}\n優惠碼 ${quote.appliedCoupon.code}（${quote.appliedCoupon.labelZh}）：-${formatTwd(quote.appliedCoupon.discountTwd)}`
+              : null,
             `預估總價：${formatTwd(quote.breakdown.totalTwd)}${
               quantity > 1 ? `（單件 ${formatTwd(quote.breakdown.unitPriceTwd)}）` : ''
             }`,
@@ -851,6 +968,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             `Est. Time: ${formatDuration(quote.estimatedPrintHours, locale)}`,
             extraLines ? `Extra Fees:\n${extraLines}` : null,
             `--------------`,
+            quote.appliedCoupon
+              ? `Subtotal: ${formatTwd(quote.breakdown.subtotalBeforeDiscountTwd ?? quote.breakdown.totalTwd)}\nPromo ${quote.appliedCoupon.code} (${quote.appliedCoupon.label}): -${formatTwd(quote.appliedCoupon.discountTwd)}`
+              : null,
             `Estimated Total: ${formatTwd(quote.breakdown.totalTwd)}${
               quantity > 1 ? ` (${formatTwd(quote.breakdown.unitPriceTwd)} / ea)` : ''
             }`,
@@ -1342,6 +1462,26 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                         <span className="mono">
                           {f.type} {f.usedGrams}g
                         </span>
+                        {(() => {
+                          const fid = slotFilamentInfo?.map[parseInt(f.slotId, 10) - 1];
+                          const fil = fid ? filamentById.get(fid) : undefined;
+                          return fil ? (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <span>→</span>
+                              <span
+                                style={{
+                                  width: 10,
+                                  height: 10,
+                                  borderRadius: 3,
+                                  backgroundColor: fil.colorHex,
+                                  border: '1px solid rgba(0,0,0,0.2)',
+                                  display: 'inline-block',
+                                }}
+                              />
+                              <span>{locale === 'zh-TW' ? fil.nameZh : fil.name}</span>
+                            </span>
+                          ) : null;
+                        })()}
                       </span>
                     ))}
                   </div>
@@ -1526,6 +1666,18 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 )
               )}
             </div>
+            {slotFilamentInfo && (
+              <button
+                type="button"
+                id="btn-apply-3mf-colors"
+                className="btn btn-secondary btn-sm"
+                style={{ marginBottom: 10 }}
+                onClick={applyFileSlotColors}
+              >
+                <Palette size={13} />
+                <span>{t.apply3mfColorsBtn}</span>
+              </button>
+            )}
             <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--ink-muted)' }}>
               {isComponentColorMode
                 ? hasComponents
@@ -2371,6 +2523,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 <div className="quote-hero-top">
                   <div>
                     <div className="quote-total-label">{t.totalEstimate}</div>
+                    {quote.appliedCoupon && quote.breakdown.subtotalBeforeDiscountTwd != null && (
+                      <div className="quote-original-price mono" id="quote-original-price">
+                        {formatTwd(quote.breakdown.subtotalBeforeDiscountTwd)}
+                      </div>
+                    )}
                     <div className="quote-total-price mono" id="quote-total-price">
                       {formatTwd(quote.breakdown.totalTwd)}
                     </div>
@@ -2408,6 +2565,66 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                     </span>
                   </div>
                 </div>
+              </div>
+
+              {/* Promo / Coupon Code */}
+              <div className="coupon-box no-print" id="coupon-box">
+                <label className="field-label" htmlFor="input-coupon-code" style={{ marginBottom: 6 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Tag size={13} />
+                    {t.couponLabel}
+                  </span>
+                </label>
+                <div className="coupon-row">
+                  <input
+                    id="input-coupon-code"
+                    className="input mono"
+                    type="text"
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    maxLength={32}
+                    placeholder={t.couponPlaceholder}
+                    value={couponInput}
+                    onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (couponInput.trim()) handleApplyCoupon();
+                      }
+                    }}
+                  />
+                  {appliedCouponCode && appliedCouponCode === couponInput.trim() ? (
+                    <button
+                      type="button"
+                      id="btn-remove-coupon"
+                      className="btn btn-secondary"
+                      onClick={handleRemoveCoupon}
+                    >
+                      <X size={14} />
+                      <span>{t.couponRemove}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      id="btn-apply-coupon"
+                      className="btn btn-dark"
+                      disabled={!couponInput.trim() || quoting}
+                      onClick={handleApplyCoupon}
+                    >
+                      <span>{t.couponApply}</span>
+                    </button>
+                  )}
+                </div>
+                {couponStatusMessage && (
+                  <div
+                    id="coupon-status"
+                    className={`coupon-status ${quote.couponStatus === 'applied' ? 'ok' : 'error'}`}
+                  >
+                    {quote.couponStatus === 'applied' ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+                    <span>{couponStatusMessage}</span>
+                  </div>
+                )}
               </div>
 
               {/* Spool Stock Check Banner */}
@@ -2548,6 +2765,14 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                         <td>{t.profitMargin}</td>
                         <td>{formatTwd(quote.breakdown.profitMarginTwd)}</td>
                       </tr>
+                      {quote.appliedCoupon && (
+                        <tr className="breakdown-discount-row" id="breakdown-discount-row">
+                          <td>
+                            {t.couponDiscountRow} · {quote.appliedCoupon.code}
+                          </td>
+                          <td>-{formatTwd(quote.appliedCoupon.discountTwd)}</td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </>
@@ -2584,6 +2809,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           <div className="mobile-quote-dock-info">
             <span className="mobile-quote-dock-price mono">
               {formatTwd(quote.breakdown.totalTwd)}
+              {quote.appliedCoupon && (
+                <span className="mobile-quote-dock-discount">
+                  {' '}-{formatTwd(quote.appliedCoupon.discountTwd)}
+                </span>
+              )}
             </span>
             <span className="mobile-quote-dock-meta mono">
               {quote.estimatedWeightGrams}g · {formatDuration(quote.estimatedPrintHours, locale)}

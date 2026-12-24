@@ -5,6 +5,7 @@ import {
 } from '../../shared/pricing';
 import { parseMakerWorldUrl } from '../../shared/makerworld';
 import {
+  DEFAULT_COUPONS,
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
@@ -12,6 +13,7 @@ import {
   DEFAULT_PROVIDER_CONTROLS,
 } from '../../shared/defaultData';
 import type {
+  AdminCoupon,
   AdminDataResponse,
   AdminExtraFee,
   AdminFilament,
@@ -65,6 +67,7 @@ function loadDemoState(): AdminDataResponse {
             parsed.providerControls || DEFAULT_PROVIDER_CONTROLS.map((c) => ({ ...c })),
           printedItems:
             parsed.printedItems || DEFAULT_PRINTED_ITEMS.map((p) => ({ ...p })),
+          coupons: parsed.coupons || DEFAULT_COUPONS.map((c) => ({ ...c })),
         };
       }
     }
@@ -83,6 +86,7 @@ function loadDemoState(): AdminDataResponse {
       ...p,
       colorHexes: [...p.colorHexes],
     })),
+    coupons: DEFAULT_COUPONS.map((c) => ({ ...c })),
   };
 }
 
@@ -166,7 +170,8 @@ export async function requestQuote(req: QuoteRequest): Promise<QuoteResponse> {
     demo.filaments,
     demo.pricing,
     demo.extraFees,
-    demo.providerControls
+    demo.providerControls,
+    demo.coupons
   );
 }
 
@@ -415,4 +420,38 @@ export async function deleteAdminPrintedItem(
   return demo;
 }
 
+export async function upsertAdminCoupon(coupon: AdminCoupon): Promise<AdminDataResponse> {
+  if (activeMode === 'live') {
+    return fetchJson<AdminDataResponse>('/api/admin/coupons', {
+      method: 'POST',
+      headers: authHeader(),
+      body: JSON.stringify(coupon),
+    });
+  }
+  const demo = loadDemoState();
+  const code = coupon.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!code) throw new Error('Coupon code is required');
+  const id = coupon.id?.trim() || `coupon-${Date.now().toString(36)}`;
+  if (demo.coupons.some((c) => c.code === code && c.id !== id)) {
+    throw new Error(`Coupon code ${code} already exists`);
+  }
+  const next: AdminCoupon = { ...coupon, id, code };
+  const idx = demo.coupons.findIndex((c) => c.id === id);
+  if (idx >= 0) demo.coupons[idx] = next;
+  else demo.coupons.push(next);
+  saveDemoState(demo);
+  return demo;
+}
 
+export async function deleteAdminCoupon(id: string): Promise<AdminDataResponse> {
+  if (activeMode === 'live') {
+    return fetchJson<AdminDataResponse>(`/api/admin/coupons/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: authHeader(),
+    });
+  }
+  const demo = loadDemoState();
+  demo.coupons = demo.coupons.filter((c) => c.id !== id);
+  saveDemoState(demo);
+  return demo;
+}
