@@ -1,11 +1,13 @@
 import type {
   AdminExtraFee,
   AdminFilament,
+  AdminProviderControl,
   AppliedExtraFee,
   PerColorUsage,
   PricingConfig,
   PublicCatalogResponse,
   PublicFilament,
+  PublicProviderControl,
   QuoteRequest,
   QuoteResponse,
   StockStatus,
@@ -38,10 +40,35 @@ export function toPublicFilament(f: AdminFilament): PublicFilament {
   };
 }
 
+export function toPublicProviderControl(
+  c: AdminProviderControl
+): PublicProviderControl {
+  return {
+    id: c.id,
+    type: c.type,
+    name: c.name,
+    nameZh: c.nameZh,
+    description: c.description,
+    descriptionZh: c.descriptionZh,
+    showPriceBadge: c.showPriceBadge,
+    defaultOptionId: c.defaultOptionId,
+    options: (c.options || []).map((opt) => ({
+      id: opt.id,
+      label: opt.label,
+      labelZh: opt.labelZh,
+      ...(c.showPriceBadge ? { mode: opt.mode, amount: opt.amount } : {}),
+    })),
+    ...(c.type === 'toggle' && c.showPriceBadge
+      ? { toggleMode: c.toggleMode || 'fixed', toggleAmount: c.toggleAmount || 0 }
+      : {}),
+  };
+}
+
 export function buildPublicCatalog(
   filaments: AdminFilament[],
   pricing: PricingConfig,
-  extraFees: AdminExtraFee[]
+  extraFees: AdminExtraFee[],
+  providerControls: AdminProviderControl[] = []
 ): PublicCatalogResponse {
   return {
     printer: {
@@ -63,6 +90,10 @@ export function buildPublicCatalog(
         mode: fee.mode,
         amount: fee.amount,
       })),
+    providerControls: [...providerControls]
+      .filter((c) => c.enabled)
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map(toPublicProviderControl),
     showDetailedBreakdown: pricing.showDetailedBreakdown,
     currency: pricing.currency,
   };
@@ -84,7 +115,8 @@ export function calculateServerQuote(
   req: QuoteRequest,
   filaments: AdminFilament[],
   pricing: PricingConfig,
-  extraFees: AdminExtraFee[]
+  extraFees: AdminExtraFee[],
+  providerControls: AdminProviderControl[] = []
 ): QuoteResponse {
   const scale = Math.max(0.1, Math.min(5, (req.scalePercent || 100) / 100));
   const quantity = Math.max(1, Math.min(200, Math.round(req.quantity || 1)));
@@ -109,9 +141,7 @@ export function calculateServerQuote(
   const scaledSurfaceAreaCm2 = Math.max(0.5, req.surfaceAreaCm2 * scale * scale);
 
   // Shell + infill plastic volume model
-  // Typical 0.4mm nozzle line width is 0.42mm; top/bottom shells also contribute
   const wallThicknessCm = (wallLoops * 0.42) / 10;
-  // 0.82 geometric correction accounts for corner/edge overlap
   const shellVolumeCm3 = Math.min(
     scaledVolumeCm3,
     scaledSurfaceAreaCm2 * wallThicknessCm * 0.82
@@ -120,7 +150,6 @@ export function calculateServerQuote(
   const basePlasticVolumeCm3 =
     shellVolumeCm3 + interiorVolumeCm3 * (infillPct / 100);
 
-  // Support material volume factor
   const supportMultiplier =
     req.supports === 'heavy' ? 1.24 : req.supports === 'light' ? 1.1 : 1.0;
 
@@ -150,7 +179,6 @@ export function calculateServerQuote(
     ? Math.max(activeColors.length - 1, Math.min(2000, Math.round(req.colorChanges || 0)))
     : 0;
 
-  // AMS purge & prime tower: shared per plate batch (with slight scaling for multiple parts)
   const batchPlates = Math.max(
     1,
     Math.ceil(
@@ -221,18 +249,74 @@ export function calculateServerQuote(
     };
   });
 
+  // Resolve provider-controlled parameter time multipliers before computing print hours
+  const selectedControlsMap = req.selectedControls || {};
+  let controlTimeMultiplier = 1.0;
+
+  interface PendingControlFee {
+    id: string;
+    name: string;
+    nameZh: string;
+    mode: 'fixed' | 'percent';
+    amount: number;
+  }
+  const pendingControlFees: PendingControlFee[] = [];
+
+  for (const ctrl of providerControls) {
+    if (!ctrl.enabled) continue;
+    const selectedVal = selectedControlsMap[ctrl.id];
+
+    if (ctrl.type === 'select') {
+      const chosenId =
+        typeof selectedVal === 'string' && selectedVal
+          ? selectedVal
+          : ctrl.defaultOptionId || ctrl.options[0]?.id;
+      const opt = ctrl.options.find((o) => o.id === chosenId) || ctrl.options[0];
+      if (!opt) continue;
+
+      if (opt.timeMultiplier && opt.timeMultiplier > 0) {
+        controlTimeMultiplier *= opt.timeMultiplier;
+      }
+      if (opt.amount > 0) {
+        pendingControlFees.push({
+          id: `${ctrl.id}:${opt.id}`,
+          name: `${ctrl.name}: ${opt.label}`,
+          nameZh: `${ctrl.nameZh}：${opt.labelZh}`,
+          mode: opt.mode,
+          amount: opt.amount,
+        });
+      }
+    } else if (ctrl.type === 'toggle') {
+      const isChecked = selectedVal === true || selectedVal === 'true';
+      if (!isChecked) continue;
+      if (ctrl.toggleTimeMultiplier && ctrl.toggleTimeMultiplier > 0) {
+        controlTimeMultiplier *= ctrl.toggleTimeMultiplier;
+      }
+      if ((ctrl.toggleAmount || 0) > 0) {
+        pendingControlFees.push({
+          id: ctrl.id,
+          name: ctrl.name,
+          nameZh: ctrl.nameZh,
+          mode: ctrl.toggleMode || 'fixed',
+          amount: ctrl.toggleAmount || 0,
+        });
+      }
+    }
+  }
+
   // Print time estimation
-  // Effective volumetric speed drops at finer layer heights and increases slightly at draft heights
   const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
   const supportTimeFactor =
     req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
-  // Real prints spend time on travels, retractions, accelerations -> ~62% of peak flow
   const effectiveFlowMm3PerSec = Math.max(
     1.5,
     pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
   );
   const totalExtrudedMm3 = singlePartPlasticCm3 * 1000 * quantity;
-  const extrusionSeconds = (totalExtrudedMm3 / effectiveFlowMm3PerSec) * supportTimeFactor;
+  const extrusionSeconds =
+    (totalExtrudedMm3 / effectiveFlowMm3PerSec) *
+    supportTimeFactor *
+    controlTimeMultiplier;
   const swapSecondsTotal = effectiveSwaps * pricing.amsSwapSeconds * batchPlates;
   const heatupSecondsTotal = pricing.heatupMinutes * 60 * batchPlates;
   const estimatedPrintHours = roundTwoDecimals(
@@ -247,11 +331,10 @@ export function calculateServerQuote(
   const machineCostRaw = estimatedPrintHours * pricing.machineRateTwdPerHour;
   const setupFeeRaw = pricing.setupFeeTwd;
 
-  // Base production cost before extra fees, failure buffer, margin
   const baseProductionCost =
     materialCostRaw + purgeWasteCostRaw + electricityCostRaw + machineCostRaw + setupFeeRaw;
 
-  // Evaluate DB-configured extra fees (private rules + customer-selected add-ons)
+  // Evaluate DB-configured extra fees + provider-controlled parameter surcharges
   const selectedIds = new Set(req.selectedExtraFeeIds || []);
   const isLargePrint =
     estimatedPrintHours >= 8 || totalModelGrams + totalPurgeGrams >= 250;
@@ -283,6 +366,20 @@ export function calculateServerQuote(
       name: fee.publicLabel || fee.name,
       nameZh: fee.publicLabelZh || fee.nameZh,
       trigger: fee.trigger,
+      amountTwd: roundMoney(computed),
+    });
+  }
+
+  for (const pf of pendingControlFees) {
+    const computed =
+      pf.mode === 'percent' ? baseProductionCost * (pf.amount / 100) : pf.amount;
+    if (computed <= 0) continue;
+    extraFeesRaw += computed;
+    appliedExtraFees.push({
+      id: pf.id,
+      name: pf.name,
+      nameZh: pf.nameZh,
+      trigger: 'provider_control',
       amountTwd: roundMoney(computed),
     });
   }

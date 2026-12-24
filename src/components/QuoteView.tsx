@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   Check,
   CheckCircle2,
   Copy,
@@ -61,6 +62,33 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [supports, setSupports] = useState<SupportLevel>('none');
   const [colorChanges, setColorChanges] = useState(18);
   const [selectedExtraFeeIds, setSelectedExtraFeeIds] = useState<string[]>([]);
+  const [selectedControls, setSelectedControls] = useState<
+    Record<string, string | boolean>
+  >({});
+
+  const selectControls = useMemo(
+    () => (catalog.providerControls || []).filter((c) => c.type === 'select'),
+    [catalog.providerControls]
+  );
+  const toggleControls = useMemo(
+    () => (catalog.providerControls || []).filter((c) => c.type === 'toggle'),
+    [catalog.providerControls]
+  );
+
+  // Merge defaults for any newly loaded provider controls
+  const effectiveSelectedControls = useMemo(() => {
+    const merged: Record<string, string | boolean> = { ...selectedControls };
+    for (const ctrl of catalog.providerControls || []) {
+      if (merged[ctrl.id] === undefined) {
+        if (ctrl.type === 'select') {
+          merged[ctrl.id] = ctrl.defaultOptionId || ctrl.options[0]?.id || '';
+        } else {
+          merged[ctrl.id] = false;
+        }
+      }
+    }
+    return merged;
+  }, [catalog.providerControls, selectedControls]);
 
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [quoting, setQuoting] = useState(false);
@@ -127,6 +155,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           })),
           colorChanges: resolvedSelectedFilaments.length > 1 ? colorChanges : 0,
           selectedExtraFeeIds,
+          selectedControls: effectiveSelectedControls,
         });
         if (!cancelled) setQuote(res);
       } catch (err) {
@@ -153,6 +182,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     resolvedSelectedFilaments,
     colorChanges,
     selectedExtraFeeIds,
+    effectiveSelectedControls,
   ]);
 
   const handleAddAmsColor = () => {
@@ -588,12 +618,111 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               </div>
             </div>
 
-            {catalog.selectableFees.length > 0 && (
+            {/* Provider-Controlled Print Parameter Selectors */}
+            {selectControls.length > 0 && (
+              <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+                <div className="field-label" style={{ marginBottom: 8 }}>
+                  <span>{t.providerParamsLabel}</span>
+                </div>
+                <div className="form-grid-2">
+                  {selectControls.map((ctrl) => {
+                    const currentVal = String(
+                      effectiveSelectedControls[ctrl.id] ??
+                        ctrl.defaultOptionId ??
+                        ctrl.options[0]?.id ??
+                        ''
+                    );
+                    return (
+                      <div key={ctrl.id} className="field">
+                        <label
+                          className="field-label"
+                          htmlFor={`ctrl-select-${ctrl.id}`}
+                        >
+                          <span>{locale === 'zh-TW' ? ctrl.nameZh : ctrl.name}</span>
+                        </label>
+                        <select
+                          id={`ctrl-select-${ctrl.id}`}
+                          className="select"
+                          value={currentVal}
+                          onChange={(e) =>
+                            setSelectedControls((prev) => ({
+                              ...prev,
+                              [ctrl.id]: e.target.value,
+                            }))
+                          }
+                        >
+                          {ctrl.options.map((opt) => {
+                            const priceSuffix =
+                              ctrl.showPriceBadge && opt.amount && opt.amount > 0
+                                ? opt.mode === 'percent'
+                                  ? ` (+${opt.amount}%)`
+                                  : ` (+${formatTwd(opt.amount)})`
+                                : '';
+                            return (
+                              <option key={opt.id} value={opt.id}>
+                                {(locale === 'zh-TW' ? opt.labelZh : opt.label) +
+                                  priceSuffix}
+                              </option>
+                            );
+                          })}
+                        </select>
+                        {(ctrl.descriptionZh || ctrl.description) && (
+                          <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                            {locale === 'zh-TW' ? ctrl.descriptionZh : ctrl.description}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {(catalog.selectableFees.length > 0 || toggleControls.length > 0) && (
               <div style={{ marginTop: 14 }}>
                 <div className="field-label" style={{ marginBottom: 7 }}>
                   <span>{t.optionalAddons}</span>
                 </div>
                 <div className="addon-list">
+                  {toggleControls.map((ctrl) => {
+                    const checked = Boolean(effectiveSelectedControls[ctrl.id]);
+                    return (
+                      <label
+                        key={ctrl.id}
+                        className={`addon-item ${checked ? 'checked' : ''}`}
+                      >
+                        <div className="addon-left">
+                          <input
+                            id={`ctrl-toggle-${ctrl.id}`}
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setSelectedControls((prev) => ({
+                                ...prev,
+                                [ctrl.id]: e.target.checked,
+                              }))
+                            }
+                          />
+                          <div>
+                            <div className="addon-name">
+                              {locale === 'zh-TW' ? ctrl.nameZh : ctrl.name}
+                            </div>
+                            <div className="addon-desc">
+                              {locale === 'zh-TW' ? ctrl.descriptionZh : ctrl.description}
+                            </div>
+                          </div>
+                        </div>
+                        {ctrl.showPriceBadge && (ctrl.toggleAmount || 0) > 0 && (
+                          <span className="addon-price">
+                            {ctrl.toggleMode === 'percent'
+                              ? `+${ctrl.toggleAmount}%`
+                              : `+${formatTwd(ctrl.toggleAmount || 0)}`}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+
                   {catalog.selectableFees.map((fee) => {
                     const checked = selectedExtraFeeIds.includes(fee.id);
                     return (
@@ -631,7 +760,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         </div>
 
         {/* 3. Live Quote & Transparent Breakdown */}
-        <div className="surface-card card-section">
+        <div id="quote-breakdown-card" className="surface-card card-section">
           <div className="section-heading">
             <span className="section-heading-left">
               <Receipt size={15} />
@@ -833,6 +962,42 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           ) : null}
         </div>
       </div>
+
+      {/* Mobile Sticky Live Estimate Bar (visible on <= 768px when model is loaded) */}
+      {model && quote && (
+        <div className="mobile-quote-dock no-print" id="mobile-quote-dock">
+          <div className="mobile-quote-dock-info">
+            <span className="mobile-quote-dock-price mono">
+              {formatTwd(quote.breakdown.totalTwd)}
+            </span>
+            <span className="mobile-quote-dock-meta mono">
+              {quote.estimatedWeightGrams}g · {formatDuration(quote.estimatedPrintHours, locale)}
+            </span>
+          </div>
+          <div className="mobile-quote-dock-actions">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleCopySummary}
+              aria-label={t.copyQuote}
+            >
+              {copied ? <Check size={14} /> : <Copy size={14} />}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() =>
+                document
+                  .getElementById('quote-breakdown-card')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              }
+            >
+              <span>{locale === 'zh-TW' ? '看明細' : 'Breakdown'}</span>
+              <ArrowDown size={13} />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

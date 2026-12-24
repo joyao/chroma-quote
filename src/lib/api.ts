@@ -7,11 +7,13 @@ import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
+  DEFAULT_PROVIDER_CONTROLS,
 } from '../../shared/defaultData';
 import type {
   AdminDataResponse,
   AdminExtraFee,
   AdminFilament,
+  AdminProviderControl,
   PricingConfig,
   PublicCatalogResponse,
   QuoteRequest,
@@ -20,7 +22,7 @@ import type {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const TOKEN_STORAGE_KEY = 'chroma_quote_admin_token';
-const DEMO_STORE_KEY = 'chroma_quote_demo_fallback_v1';
+const DEMO_STORE_KEY = 'chroma_quote_demo_fallback_v2';
 
 export type ApiConnectionMode = 'live' | 'demo';
 
@@ -53,7 +55,11 @@ function loadDemoState(): AdminDataResponse {
     if (raw) {
       const parsed = JSON.parse(raw) as AdminDataResponse;
       if (parsed.filaments && parsed.pricing && parsed.extraFees) {
-        return parsed;
+        return {
+          ...parsed,
+          providerControls:
+            parsed.providerControls || DEFAULT_PROVIDER_CONTROLS.map((c) => ({ ...c })),
+        };
       }
     }
   } catch {
@@ -63,6 +69,10 @@ function loadDemoState(): AdminDataResponse {
     filaments: DEFAULT_FILAMENTS.map((f) => ({ ...f })),
     pricing: { ...DEFAULT_PRICING_CONFIG },
     extraFees: DEFAULT_EXTRA_FEES.map((e) => ({ ...e })),
+    providerControls: DEFAULT_PROVIDER_CONTROLS.map((c) => ({
+      ...c,
+      options: c.options.map((o) => ({ ...o })),
+    })),
   };
 }
 
@@ -91,7 +101,6 @@ async function fetchJson<T>(
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
-    // HTML response (e.g. GitHub Pages 404 when Worker URL is not configured yet)
     throw new Error('NON_JSON_RESPONSE');
   }
   if (!res.ok) {
@@ -111,11 +120,15 @@ export async function fetchPublicCatalog(): Promise<{
     activeMode = 'live';
     return { catalog, mode: 'live' };
   } catch {
-    // Graceful demo fallback when deployed purely statically before connecting Worker URL
     activeMode = 'demo';
     const demo = loadDemoState();
     return {
-      catalog: buildPublicCatalog(demo.filaments, demo.pricing, demo.extraFees),
+      catalog: buildPublicCatalog(
+        demo.filaments,
+        demo.pricing,
+        demo.extraFees,
+        demo.providerControls
+      ),
       mode: 'demo',
     };
   }
@@ -137,7 +150,13 @@ export async function requestQuote(req: QuoteRequest): Promise<QuoteResponse> {
   }
 
   const demo = loadDemoState();
-  return calculateServerQuote(req, demo.filaments, demo.pricing, demo.extraFees);
+  return calculateServerQuote(
+    req,
+    demo.filaments,
+    demo.pricing,
+    demo.extraFees,
+    demo.providerControls
+  );
 }
 
 export async function adminLogin(password: string): Promise<string> {
@@ -270,6 +289,44 @@ export async function deleteAdminExtraFee(
   }
   const demo = loadDemoState();
   demo.extraFees = demo.extraFees.filter((e) => e.id !== id);
+  saveDemoState(demo);
+  return demo;
+}
+
+export async function upsertAdminProviderControl(
+  control: AdminProviderControl
+): Promise<AdminDataResponse> {
+  if (activeMode === 'live') {
+    return fetchJson<AdminDataResponse>('/api/admin/controls', {
+      method: 'POST',
+      headers: authHeader(),
+      body: JSON.stringify(control),
+    });
+  }
+  const demo = loadDemoState();
+  const id = control.id?.trim() || `ctrl-${Date.now().toString(36)}`;
+  const next: AdminProviderControl = { ...control, id };
+  const idx = demo.providerControls.findIndex((c) => c.id === id);
+  if (idx >= 0) demo.providerControls[idx] = next;
+  else demo.providerControls.push(next);
+  saveDemoState(demo);
+  return demo;
+}
+
+export async function deleteAdminProviderControl(
+  id: string
+): Promise<AdminDataResponse> {
+  if (activeMode === 'live') {
+    return fetchJson<AdminDataResponse>(
+      `/api/admin/controls/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: authHeader(),
+      }
+    );
+  }
+  const demo = loadDemoState();
+  demo.providerControls = demo.providerControls.filter((c) => c.id !== id);
   saveDemoState(demo);
   return demo;
 }

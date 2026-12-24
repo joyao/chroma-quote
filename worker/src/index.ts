@@ -7,13 +7,16 @@ import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
+  DEFAULT_PROVIDER_CONTROLS,
 } from '../../shared/defaultData';
 import type {
   AdminExtraFee,
   AdminFilament,
+  AdminProviderControl,
   FinishType,
   MaterialType,
   PricingConfig,
+  ProviderControlOption,
   QuoteRequest,
 } from '../../shared/types';
 
@@ -79,6 +82,23 @@ interface ExtraFeeRow {
   enabled: number;
   public_label: string | null;
   public_label_zh: string | null;
+}
+
+interface ProviderControlRow {
+  id: string;
+  type: string;
+  name: string;
+  name_zh: string;
+  description: string;
+  description_zh: string;
+  enabled: number;
+  show_price_badge: number;
+  default_option_id: string | null;
+  options_json: string;
+  toggle_mode: string;
+  toggle_amount: number;
+  toggle_time_multiplier: number;
+  sort_order: number;
 }
 
 function corsHeaders(request: Request, env: Env): Record<string, string> {
@@ -194,6 +214,32 @@ function mapExtraFeeRow(row: ExtraFeeRow): AdminExtraFee {
   };
 }
 
+function mapProviderControlRow(row: ProviderControlRow): AdminProviderControl {
+  let options: ProviderControlOption[] = [];
+  try {
+    const parsed = JSON.parse(row.options_json || '[]');
+    if (Array.isArray(parsed)) options = parsed as ProviderControlOption[];
+  } catch {
+    options = [];
+  }
+  return {
+    id: row.id,
+    type: row.type === 'toggle' ? 'toggle' : 'select',
+    name: row.name,
+    nameZh: row.name_zh,
+    description: row.description || '',
+    descriptionZh: row.description_zh || '',
+    enabled: Boolean(row.enabled),
+    showPriceBadge: Boolean(row.show_price_badge),
+    defaultOptionId: row.default_option_id || options[0]?.id || '',
+    options,
+    toggleMode: row.toggle_mode === 'percent' ? 'percent' : 'fixed',
+    toggleAmount: Number(row.toggle_amount || 0),
+    toggleTimeMultiplier: Number(row.toggle_time_multiplier || 1),
+    sortOrder: Number(row.sort_order || 10),
+  };
+}
+
 async function loadState(db: D1DatabaseLike) {
   const [filamentsRes, pricingRes, feesRes] = await Promise.all([
     db
@@ -202,6 +248,19 @@ async function loadState(db: D1DatabaseLike) {
     db.prepare('SELECT * FROM pricing_config WHERE id = 1').first<PricingRow>(),
     db.prepare('SELECT * FROM extra_fees ORDER BY trigger ASC, name ASC').all<ExtraFeeRow>(),
   ]);
+
+  let providerControls: AdminProviderControl[] = DEFAULT_PROVIDER_CONTROLS;
+  try {
+    const controlsRes = await db
+      .prepare('SELECT * FROM provider_controls ORDER BY sort_order ASC, name ASC')
+      .all<ProviderControlRow>();
+    if (controlsRes.results && controlsRes.results.length > 0) {
+      providerControls = controlsRes.results.map(mapProviderControlRow);
+    }
+  } catch {
+    // Table may not exist yet before 0003 migration is applied
+    providerControls = DEFAULT_PROVIDER_CONTROLS;
+  }
 
   const filaments =
     filamentsRes.results && filamentsRes.results.length > 0
@@ -215,7 +274,7 @@ async function loadState(db: D1DatabaseLike) {
       ? feesRes.results.map(mapExtraFeeRow)
       : DEFAULT_EXTRA_FEES;
 
-  return { filaments, pricing, extraFees };
+  return { filaments, pricing, extraFees, providerControls };
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -290,7 +349,6 @@ export default {
     const path = url.pathname;
 
     try {
-      // Health check
       if (path === '/api/health' && request.method === 'GET') {
         return jsonResponse(
           {
@@ -304,18 +362,16 @@ export default {
         );
       }
 
-      // Public catalog (hides raw spool costs, remaining grams, margins, automatic extra fees)
       if (path === '/api/catalog' && request.method === 'GET') {
-        const { filaments, pricing, extraFees } = await loadState(env.DB);
+        const { filaments, pricing, extraFees, providerControls } = await loadState(env.DB);
         return jsonResponse(
-          buildPublicCatalog(filaments, pricing, extraFees),
+          buildPublicCatalog(filaments, pricing, extraFees, providerControls),
           200,
           request,
           env
         );
       }
 
-      // Server-side quote calculation using private D1 pricing & extra fees
       if (path === '/api/quote' && request.method === 'POST') {
         const body = (await request.json()) as QuoteRequest;
         if (
@@ -327,12 +383,17 @@ export default {
           return jsonResponse({ error: 'Invalid quote geometry payload' }, 400, request, env);
         }
 
-        const { filaments, pricing, extraFees } = await loadState(env.DB);
-        const quote = calculateServerQuote(body, filaments, pricing, extraFees);
+        const { filaments, pricing, extraFees, providerControls } = await loadState(env.DB);
+        const quote = calculateServerQuote(
+          body,
+          filaments,
+          pricing,
+          extraFees,
+          providerControls
+        );
         return jsonResponse(quote, 200, request, env);
       }
 
-      // Admin login
       if (path === '/api/admin/login' && request.method === 'POST') {
         const body = (await request.json()) as { password?: string };
         const expected = env.ADMIN_PASSWORD || 'chroma-dev-admin';
@@ -345,7 +406,6 @@ export default {
         return jsonResponse({ token }, 200, request, env);
       }
 
-      // Protected Admin endpoints
       if (path.startsWith('/api/admin/')) {
         const authorized = await requireAdmin(request, env);
         if (!authorized) {
@@ -527,6 +587,79 @@ export default {
         if (path.startsWith('/api/admin/extra-fees/') && request.method === 'DELETE') {
           const id = decodeURIComponent(path.replace('/api/admin/extra-fees/', ''));
           await env.DB.prepare('DELETE FROM extra_fees WHERE id = ?').bind(id).run();
+          const state = await loadState(env.DB);
+          return jsonResponse(state, 200, request, env);
+        }
+
+        if (path === '/api/admin/controls' && request.method === 'POST') {
+          const ctrl = (await request.json()) as AdminProviderControl;
+          const id =
+            ctrl.id?.trim() ||
+            `ctrl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+
+          const options = (ctrl.options || []).map((opt, idx) => ({
+            id: opt.id?.trim() || `opt-${idx + 1}-${Math.random().toString(36).slice(2, 5)}`,
+            label: opt.label,
+            labelZh: opt.labelZh || opt.label,
+            mode: opt.mode === 'percent' ? 'percent' : 'fixed',
+            amount: Number(opt.amount || 0),
+            timeMultiplier: Number(opt.timeMultiplier || 1),
+          }));
+
+          const defaultOptionId =
+            ctrl.type === 'select'
+              ? ctrl.defaultOptionId && options.some((o) => o.id === ctrl.defaultOptionId)
+                ? ctrl.defaultOptionId
+                : options[0]?.id || ''
+              : '';
+
+          await env.DB.prepare(
+            `INSERT INTO provider_controls (
+              id, type, name, name_zh, description, description_zh,
+              enabled, show_price_badge, default_option_id, options_json,
+              toggle_mode, toggle_amount, toggle_time_multiplier, sort_order, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+              type=excluded.type,
+              name=excluded.name,
+              name_zh=excluded.name_zh,
+              description=excluded.description,
+              description_zh=excluded.description_zh,
+              enabled=excluded.enabled,
+              show_price_badge=excluded.show_price_badge,
+              default_option_id=excluded.default_option_id,
+              options_json=excluded.options_json,
+              toggle_mode=excluded.toggle_mode,
+              toggle_amount=excluded.toggle_amount,
+              toggle_time_multiplier=excluded.toggle_time_multiplier,
+              sort_order=excluded.sort_order,
+              updated_at=datetime('now')`
+          )
+            .bind(
+              id,
+              ctrl.type === 'toggle' ? 'toggle' : 'select',
+              ctrl.name,
+              ctrl.nameZh || ctrl.name,
+              ctrl.description || '',
+              ctrl.descriptionZh || '',
+              ctrl.enabled ? 1 : 0,
+              ctrl.showPriceBadge ? 1 : 0,
+              defaultOptionId,
+              JSON.stringify(options),
+              ctrl.toggleMode === 'percent' ? 'percent' : 'fixed',
+              Number(ctrl.toggleAmount || 0),
+              Number(ctrl.toggleTimeMultiplier || 1),
+              Number(ctrl.sortOrder || 10)
+            )
+            .run();
+
+          const state = await loadState(env.DB);
+          return jsonResponse(state, 200, request, env);
+        }
+
+        if (path.startsWith('/api/admin/controls/') && request.method === 'DELETE') {
+          const id = decodeURIComponent(path.replace('/api/admin/controls/', ''));
+          await env.DB.prepare('DELETE FROM provider_controls WHERE id = ?').bind(id).run();
           const state = await loadState(env.DB);
           return jsonResponse(state, 200, request, env);
         }

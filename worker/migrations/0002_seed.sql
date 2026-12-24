@@ -8,11 +8,11 @@ INSERT OR IGNORE INTO pricing_config (
   heatup_minutes, ams_purge_grams_per_swap, ams_swap_seconds,
   ams_prime_tower_grams, show_detailed_breakdown, currency
 ) VALUES (
-  1, 'Bambu Lab P1S / X1C (AMS)', 256, 256, 256,
-  135, 4.5, 35,
+  1, 'Bambu Lab A1 (AMS lite)', 256, 256, 256,
+  95, 4.5, 35,
   60, 6, 10,
-  25, 150, 16,
-  7, 0.8, 45,
+  25, 150, 15,
+  6, 0.8, 45,
   12, 1, 'TWD'
 );
 

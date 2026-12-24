@@ -7,6 +7,7 @@ import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
+  DEFAULT_PROVIDER_CONTROLS,
 } from '../shared/defaultData';
 import { buildPublicCatalog } from '../shared/pricing';
 import {
@@ -42,7 +43,12 @@ export function App() {
   const [connectionMode, setConnectionMode] = useState<ApiConnectionMode>('live');
 
   const [catalog, setCatalog] = useState<PublicCatalogResponse>(() =>
-    buildPublicCatalog(DEFAULT_FILAMENTS, DEFAULT_PRICING_CONFIG, DEFAULT_EXTRA_FEES)
+    buildPublicCatalog(
+      DEFAULT_FILAMENTS,
+      DEFAULT_PRICING_CONFIG,
+      DEFAULT_EXTRA_FEES,
+      DEFAULT_PROVIDER_CONTROLS
+    )
   );
   const [model, setModel] = useState<ParsedModel | null>(null);
   const [parsing, setParsing] = useState(false);

@@ -413,10 +413,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         onDrop={handleDrop}
       >
         <div className="viewport-top-bar">
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <span className="viewport-chip">
+          <div className="viewport-badges">
+            <span className="viewport-chip viewport-printer-chip">
               <Box size={13} />
-              <span>
+              <span className="chip-text-truncate">
                 {printer.name} ({printer.xMm}×{printer.yMm}×{printer.zMm})
               </span>
             </span>
@@ -442,28 +442,34 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                   type="button"
                   id="btn-replace-model"
                   className="icon-btn"
+                  title={t.replaceFile}
+                  aria-label={t.replaceFile}
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  <Upload size={13} />
-                  <span>{t.replaceFile}</span>
+                  <Upload size={14} />
+                  <span className="btn-label-desktop">{t.replaceFile}</span>
                 </button>
                 <button
                   type="button"
                   id="btn-toggle-wireframe"
                   className={`icon-btn ${wireframe ? 'active' : ''}`}
+                  title={t.wireframe}
+                  aria-label={t.wireframe}
                   onClick={() => setWireframe((v) => !v)}
                 >
-                  <Grid3X3 size={13} />
-                  <span>{t.wireframe}</span>
+                  <Grid3X3 size={14} />
+                  <span className="btn-label-desktop">{t.wireframe}</span>
                 </button>
                 <button
                   type="button"
                   id="btn-reset-camera"
                   className="icon-btn"
+                  title={t.resetCamera}
+                  aria-label={t.resetCamera}
                   onClick={focusCameraOnModel}
                 >
-                  <RotateCcw size={13} />
-                  <span>{t.resetCamera}</span>
+                  <RotateCcw size={14} />
+                  <span className="btn-label-desktop">{t.resetCamera}</span>
                 </button>
               </>
             )}

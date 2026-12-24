@@ -14,22 +14,27 @@ import type {
   AdminDataResponse,
   AdminExtraFee,
   AdminFilament,
+  AdminProviderControl,
   ExtraFeeMode,
   ExtraFeeTrigger,
   FinishType,
   MaterialType,
   PricingConfig,
+  ProviderControlOption,
+  ProviderControlType,
 } from '../../shared/types';
 import {
   adminLogin,
   deleteAdminExtraFee,
   deleteAdminFilament,
+  deleteAdminProviderControl,
   fetchAdminData,
   getStoredAdminToken,
   saveAdminPricing,
   setStoredAdminToken,
   upsertAdminExtraFee,
   upsertAdminFilament,
+  upsertAdminProviderControl,
 } from '../lib/api';
 import type { Locale } from '../i18n/translations';
 import { formatTwd, TRANSLATIONS } from '../i18n/translations';
@@ -39,7 +44,7 @@ interface AdminViewProps {
   onDataUpdated: () => Promise<void>;
 }
 
-type AdminTab = 'filaments' | 'pricing' | 'fees';
+type AdminTab = 'filaments' | 'pricing' | 'controls' | 'fees';
 
 const EMPTY_FILAMENT: AdminFilament = {
   id: '',
@@ -73,6 +78,40 @@ const EMPTY_FEE: AdminExtraFee = {
   enabled: true,
 };
 
+const EMPTY_CONTROL: AdminProviderControl = {
+  id: '',
+  type: 'select',
+  name: '',
+  nameZh: '',
+  description: '',
+  descriptionZh: '',
+  enabled: true,
+  showPriceBadge: true,
+  defaultOptionId: 'opt-1',
+  options: [
+    {
+      id: 'opt-1',
+      label: 'Standard',
+      labelZh: '標準預設',
+      mode: 'fixed',
+      amount: 0,
+      timeMultiplier: 1,
+    },
+    {
+      id: 'opt-2',
+      label: 'Upgraded Option',
+      labelZh: '升級加價選項',
+      mode: 'fixed',
+      amount: 60,
+      timeMultiplier: 1,
+    },
+  ],
+  toggleMode: 'fixed',
+  toggleAmount: 50,
+  toggleTimeMultiplier: 1,
+  sortOrder: 10,
+};
+
 export const AdminView: React.FC<AdminViewProps> = ({
   locale,
   onDataUpdated,
@@ -89,6 +128,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const [editingFilament, setEditingFilament] = useState<AdminFilament | null>(null);
   const [editingFee, setEditingFee] = useState<AdminExtraFee | null>(null);
+  const [editingControl, setEditingControl] = useState<AdminProviderControl | null>(null);
   const [pricingDraft, setPricingDraft] = useState<PricingConfig | null>(null);
 
   const showToast = (msg: string) => {
@@ -234,6 +274,87 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const handleSaveControl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingControl || !editingControl.name.trim()) return;
+    setLoading(true);
+    try {
+      const next = await upsertAdminProviderControl(editingControl);
+      setAdminData(next);
+      setEditingControl(null);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleControl = async (ctrl: AdminProviderControl) => {
+    setLoading(true);
+    try {
+      const next = await upsertAdminProviderControl({
+        ...ctrl,
+        enabled: !ctrl.enabled,
+      });
+      setAdminData(next);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteControl = async (id: string) => {
+    setLoading(true);
+    try {
+      const next = await deleteAdminProviderControl(id);
+      setAdminData(next);
+      await onDataUpdated();
+      showToast(t.savedToast);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const updateEditingControlOption = (
+    idx: number,
+    patch: Partial<ProviderControlOption>
+  ) => {
+    if (!editingControl) return;
+    const options = editingControl.options.map((opt, i) =>
+      i === idx ? { ...opt, ...patch } : opt
+    );
+    setEditingControl({ ...editingControl, options });
+  };
+
+  const addEditingControlOption = () => {
+    if (!editingControl) return;
+    const newOpt: ProviderControlOption = {
+      id: `opt-${Date.now().toString(36)}`,
+      label: 'New Option',
+      labelZh: '新選項',
+      mode: 'fixed',
+      amount: 50,
+      timeMultiplier: 1,
+    };
+    setEditingControl({
+      ...editingControl,
+      options: [...editingControl.options, newOpt],
+    });
+  };
+
+  const removeEditingControlOption = (idx: number) => {
+    if (!editingControl || editingControl.options.length <= 1) return;
+    const remaining = editingControl.options.filter((_, i) => i !== idx);
+    setEditingControl({
+      ...editingControl,
+      options: remaining,
+      defaultOptionId: remaining.some((o) => o.id === editingControl.defaultOptionId)
+        ? editingControl.defaultOptionId
+        : remaining[0]?.id,
+    });
+  };
+
   const triggerLabel = (trigger: ExtraFeeTrigger) => {
     switch (trigger) {
       case 'always':
@@ -349,6 +470,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
           onClick={() => setActiveTab('pricing')}
         >
           {t.tabPricing}
+        </button>
+        <button
+          type="button"
+          id="admin-tab-controls"
+          className={`admin-tab ${activeTab === 'controls' ? 'active' : ''}`}
+          onClick={() => setActiveTab('controls')}
+        >
+          {t.tabControls} ({adminData?.providerControls?.length ?? 0})
         </button>
         <button
           type="button"
@@ -645,7 +774,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
                   return (
                     <tr key={f.id}>
-                      <td>
+                      <td data-label="Color" className="cell-primary">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                           <span
                             className={`swatch-chip finish-${f.finish}`}
@@ -666,29 +795,33 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           </div>
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Material">
                         <span className="badge badge-neutral">
                           {f.material} · {f.finish}
                         </span>
                       </td>
-                      <td className="mono">{formatTwd(f.costPerKgTwd)}</td>
-                      <td>
-                        <div className="mono" style={{ fontSize: 12 }}>
-                          {f.remainingGrams}g / {f.totalGrams}g
-                        </div>
-                        <div className="spool-bar-track">
-                          <div
-                            className="spool-bar-fill"
-                            style={{ width: `${pct}%`, background: barColor }}
-                          />
+                      <td data-label={t.costPerKg} className="mono">
+                        {formatTwd(f.costPerKgTwd)}
+                      </td>
+                      <td data-label="Spool">
+                        <div>
+                          <div className="mono" style={{ fontSize: 12 }}>
+                            {f.remainingGrams}g / {f.totalGrams}g
+                          </div>
+                          <div className="spool-bar-track">
+                            <div
+                              className="spool-bar-fill"
+                              style={{ width: `${pct}%`, background: barColor }}
+                            />
+                          </div>
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Quick Stock">
                         <div style={{ display: 'flex', gap: 4 }}>
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm mono"
-                            style={{ padding: '3px 7px' }}
+                            style={{ padding: '4px 8px' }}
                             onClick={() =>
                               handleQuickAdjustGrams(f, f.remainingGrams - 50)
                             }
@@ -698,28 +831,28 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            style={{ padding: '3px 7px' }}
+                            style={{ padding: '4px 8px' }}
                             title="Refill spool to 100%"
                             onClick={() => handleQuickAdjustGrams(f, f.totalGrams)}
                           >
-                            <RefreshCw size={11} />
+                            <RefreshCw size={12} />
                           </button>
                         </div>
                       </td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <td data-label="Actions" className="cell-actions">
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
                           onClick={() => setEditingFilament({ ...f })}
                         >
-                          <Edit3 size={13} />
+                          <Edit3 size={14} />
                         </button>
                         <button
                           type="button"
                           className="btn btn-danger-ghost btn-sm"
                           onClick={() => handleDeleteFilament(f.id)}
                         >
-                          <Trash2 size={13} />
+                          <Trash2 size={14} />
                         </button>
                       </td>
                     </tr>
@@ -1114,23 +1247,25 @@ export const AdminView: React.FC<AdminViewProps> = ({
               <tbody>
                 {adminData.extraFees.map((fee) => (
                   <tr key={fee.id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>
-                        {locale === 'zh-TW' ? fee.nameZh : fee.name}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                        {locale === 'zh-TW' ? fee.descriptionZh : fee.description}
+                    <td data-label="Rule" className="cell-primary">
+                      <div>
+                        <div style={{ fontWeight: 600 }}>
+                          {locale === 'zh-TW' ? fee.nameZh : fee.name}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                          {locale === 'zh-TW' ? fee.descriptionZh : fee.description}
+                        </div>
                       </div>
                     </td>
-                    <td>
+                    <td data-label="Trigger">
                       <span className="badge badge-neutral">
                         {triggerLabel(fee.trigger)}
                       </span>
                     </td>
-                    <td className="mono">
+                    <td data-label="Amount" className="mono">
                       {fee.mode === 'percent' ? `+${fee.amount}%` : formatTwd(fee.amount)}
                     </td>
-                    <td>
+                    <td data-label="Status">
                       <button
                         type="button"
                         className={`badge ${fee.enabled ? 'badge-ok' : 'badge-neutral'}`}
@@ -1140,20 +1275,479 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         {fee.enabled ? 'Enabled' : 'Paused'}
                       </button>
                     </td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <td data-label="Actions" className="cell-actions">
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
                         onClick={() => setEditingFee({ ...fee })}
                       >
-                        <Edit3 size={13} />
+                        <Edit3 size={14} />
                       </button>
                       <button
                         type="button"
                         className="btn btn-danger-ghost btn-sm"
                         onClick={() => handleDeleteFee(fee.id)}
                       >
-                        <Trash2 size={13} />
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: Provider-Controlled Print Parameters & Paid Add-ons */}
+      {activeTab === 'controls' && adminData && (
+        <div className="surface-card card-section">
+          <div className="section-heading">
+            <span>{t.tabControls}</span>
+            <button
+              type="button"
+              id="btn-add-control"
+              className="btn btn-primary btn-sm"
+              onClick={() =>
+                setEditingControl({
+                  ...EMPTY_CONTROL,
+                  options: EMPTY_CONTROL.options.map((o) => ({ ...o })),
+                })
+              }
+            >
+              <Plus size={14} />
+              <span>{t.addControlBtn}</span>
+            </button>
+          </div>
+
+          {editingControl && (
+            <form className="editor-panel" onSubmit={handleSaveControl}>
+              <div className="form-grid-3" style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label className="field-label">Control Type</label>
+                  <select
+                    className="select"
+                    value={editingControl.type}
+                    onChange={(e) =>
+                      setEditingControl({
+                        ...editingControl,
+                        type: e.target.value as ProviderControlType,
+                      })
+                    }
+                  >
+                    <option value="select">Select Parameter Group (Dropdown)</option>
+                    <option value="toggle">Paid Add-on Toggle (Checkbox)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field-label">Title (EN)</label>
+                  <input
+                    className="input"
+                    required
+                    value={editingControl.name}
+                    onChange={(e) =>
+                      setEditingControl({ ...editingControl, name: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">顯示名稱 (繁體中文)</label>
+                  <input
+                    className="input"
+                    required
+                    value={editingControl.nameZh}
+                    onChange={(e) =>
+                      setEditingControl({ ...editingControl, nameZh: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="form-grid-3" style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label className="field-label">Description (EN)</label>
+                  <input
+                    className="input"
+                    value={editingControl.description}
+                    onChange={(e) =>
+                      setEditingControl({
+                        ...editingControl,
+                        description: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">說明 (繁體中文)</label>
+                  <input
+                    className="input"
+                    value={editingControl.descriptionZh}
+                    onChange={(e) =>
+                      setEditingControl({
+                        ...editingControl,
+                        descriptionZh: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">Sort Order</label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    value={editingControl.sortOrder}
+                    onChange={(e) =>
+                      setEditingControl({
+                        ...editingControl,
+                        sortOrder: Number(e.target.value),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              {editingControl.type === 'toggle' ? (
+                <div className="form-grid-3" style={{ marginBottom: 12 }}>
+                  <div className="field">
+                    <label className="field-label">Extra Charge Mode</label>
+                    <select
+                      className="select"
+                      value={editingControl.toggleMode || 'fixed'}
+                      onChange={(e) =>
+                        setEditingControl({
+                          ...editingControl,
+                          toggleMode: e.target.value as ExtraFeeMode,
+                        })
+                      }
+                    >
+                      <option value="fixed">{t.feeFixed}</option>
+                      <option value="percent">{t.feePercent}</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Extra Money (NT$ or %)</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      value={editingControl.toggleAmount ?? 0}
+                      onChange={(e) =>
+                        setEditingControl({
+                          ...editingControl,
+                          toggleAmount: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Print Time Multiplier (e.g. 1.15)</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      step="0.05"
+                      min={0.5}
+                      max={4}
+                      value={editingControl.toggleTimeMultiplier ?? 1}
+                      onChange={(e) =>
+                        setEditingControl({
+                          ...editingControl,
+                          toggleTimeMultiplier: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: 12,
+                    borderRadius: 8,
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div className="section-heading" style={{ marginBottom: 10 }}>
+                    <span style={{ fontSize: 13 }}>Selectable Options & Extra Money</span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={addEditingControlOption}
+                    >
+                      <Plus size={13} />
+                      <span>Add Option</span>
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {editingControl.options.map((opt, idx) => (
+                      <div
+                        key={opt.id}
+                        style={{
+                          padding: 10,
+                          borderRadius: 8,
+                          background: 'var(--bg-canvas)',
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <div className="form-grid-3" style={{ marginBottom: 8 }}>
+                          <div className="field">
+                            <label className="field-label">Option (EN)</label>
+                            <input
+                              className="input"
+                              required
+                              value={opt.label}
+                              onChange={(e) =>
+                                updateEditingControlOption(idx, {
+                                  label: e.target.value,
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label className="field-label">選項名稱 (中文)</label>
+                            <input
+                              className="input"
+                              required
+                              value={opt.labelZh}
+                              onChange={(e) =>
+                                updateEditingControlOption(idx, {
+                                  labelZh: e.target.value,
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label className="field-label">Extra Mode & Amount</label>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                              <select
+                                className="select"
+                                value={opt.mode}
+                                onChange={(e) =>
+                                  updateEditingControlOption(idx, {
+                                    mode: e.target.value as ExtraFeeMode,
+                                  })
+                                }
+                              >
+                                <option value="fixed">NT$</option>
+                                <option value="percent">%</option>
+                              </select>
+                              <input
+                                className="input mono"
+                                type="number"
+                                min={0}
+                                value={opt.amount}
+                                onChange={(e) =>
+                                  updateEditingControlOption(idx, {
+                                    amount: Number(e.target.value),
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                              <input
+                                type="radio"
+                                name="default-opt"
+                                checked={editingControl.defaultOptionId === opt.id}
+                                onChange={() =>
+                                  setEditingControl({
+                                    ...editingControl,
+                                    defaultOptionId: opt.id,
+                                  })
+                                }
+                              />
+                              <span>Default</span>
+                            </label>
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                              <span>Time ×</span>
+                              <input
+                                className="input mono"
+                                style={{ width: 72, minHeight: 30, padding: '3px 6px', fontSize: 12 }}
+                                type="number"
+                                step="0.05"
+                                min={0.5}
+                                max={4}
+                                value={opt.timeMultiplier ?? 1}
+                                onChange={(e) =>
+                                  updateEditingControlOption(idx, {
+                                    timeMultiplier: Number(e.target.value),
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+
+                          {editingControl.options.length > 1 && (
+                            <button
+                              type="button"
+                              className="btn btn-danger-ghost btn-sm"
+                              onClick={() => removeEditingControlOption(idx)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={editingControl.enabled}
+                      onChange={(e) =>
+                        setEditingControl({
+                          ...editingControl,
+                          enabled: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>Enabled</span>
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={editingControl.showPriceBadge}
+                      onChange={(e) =>
+                        setEditingControl({
+                          ...editingControl,
+                          showPriceBadge: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>Show +NT$ price on choice</span>
+                  </label>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setEditingControl(null)}
+                  >
+                    {t.cancelBtn}
+                  </button>
+                  <button type="submit" className="btn btn-dark btn-sm" disabled={loading}>
+                    <Save size={14} />
+                    <span>{t.saveChanges}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          <div className="admin-table-wrap">
+            <table className="admin-table">
+              <thead>
+                <tr>
+                  <th>Control</th>
+                  <th>Type</th>
+                  <th>Options / Surcharge</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(adminData.providerControls || []).map((ctrl) => (
+                  <tr key={ctrl.id}>
+                    <td data-label="Control" className="cell-primary">
+                      <div>
+                        <div style={{ fontWeight: 600 }}>
+                          {locale === 'zh-TW' ? ctrl.nameZh : ctrl.name}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                          {locale === 'zh-TW' ? ctrl.descriptionZh : ctrl.description}
+                        </div>
+                      </div>
+                    </td>
+                    <td data-label="Type">
+                      <span className="badge badge-neutral">
+                        {ctrl.type === 'select' ? 'Parameter Select' : 'Toggle Add-on'}
+                      </span>
+                    </td>
+                    <td data-label="Pricing">
+                      {ctrl.type === 'toggle' ? (
+                        <span className="mono">
+                          {ctrl.toggleMode === 'percent'
+                            ? `+${ctrl.toggleAmount || 0}%`
+                            : `+${formatTwd(ctrl.toggleAmount || 0)}`}
+                        </span>
+                      ) : (
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: 4,
+                            flexWrap: 'wrap',
+                            justifyContent: 'flex-end',
+                          }}
+                        >
+                          {ctrl.options.map((opt) => (
+                            <span key={opt.id} className="badge badge-neutral mono">
+                              {locale === 'zh-TW' ? opt.labelZh : opt.label}
+                              {opt.amount > 0
+                                ? opt.mode === 'percent'
+                                  ? ` +${opt.amount}%`
+                                  : ` +${opt.amount}`
+                                : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td data-label="Status">
+                      <button
+                        type="button"
+                        className={`badge ${ctrl.enabled ? 'badge-ok' : 'badge-neutral'}`}
+                        style={{ border: 'none', cursor: 'pointer' }}
+                        onClick={() => handleToggleControl(ctrl)}
+                      >
+                        {ctrl.enabled ? 'Enabled' : 'Paused'}
+                      </button>
+                    </td>
+                    <td data-label="Actions" className="cell-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          setEditingControl({
+                            ...ctrl,
+                            options: ctrl.options.map((o) => ({ ...o })),
+                          })
+                        }
+                      >
+                        <Edit3 size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger-ghost btn-sm"
+                        onClick={() => handleDeleteControl(ctrl.id)}
+                      >
+                        <Trash2 size={14} />
                       </button>
                     </td>
                   </tr>

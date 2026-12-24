@@ -73,6 +73,57 @@ export interface AdminExtraFee {
   publicLabelZh?: string;
 }
 
+export type ProviderControlType = 'select' | 'toggle';
+
+export interface ProviderControlOption {
+  id: string;
+  label: string;
+  labelZh: string;
+  mode: ExtraFeeMode;
+  amount: number;
+  timeMultiplier?: number;
+}
+
+export interface AdminProviderControl {
+  id: string;
+  type: ProviderControlType;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  enabled: boolean;
+  showPriceBadge: boolean;
+  defaultOptionId?: string;
+  options: ProviderControlOption[];
+  // Used when type === 'toggle'
+  toggleMode?: ExtraFeeMode;
+  toggleAmount?: number;
+  toggleTimeMultiplier?: number;
+  sortOrder: number;
+}
+
+export interface PublicProviderControlOption {
+  id: string;
+  label: string;
+  labelZh: string;
+  mode?: ExtraFeeMode;
+  amount?: number;
+}
+
+export interface PublicProviderControl {
+  id: string;
+  type: ProviderControlType;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  showPriceBadge: boolean;
+  defaultOptionId?: string;
+  options: PublicProviderControlOption[];
+  toggleMode?: ExtraFeeMode;
+  toggleAmount?: number;
+}
+
 export interface PricingConfig {
   printerName: string;
   buildVolumeX: number;
@@ -99,6 +150,7 @@ export interface PublicCatalogResponse {
   printer: PrinterBuildVolume;
   filaments: PublicFilament[];
   selectableFees: PublicExtraFee[];
+  providerControls: PublicProviderControl[];
   showDetailedBreakdown: boolean;
   currency: 'TWD';
 }
@@ -128,6 +180,7 @@ export interface QuoteRequest {
   colors: ColorAllocationInput[];
   colorChanges: number;
   selectedExtraFeeIds: string[];
+  selectedControls?: Record<string, string | boolean>;
 }
 
 export interface PerColorUsage {
@@ -149,7 +202,7 @@ export interface AppliedExtraFee {
   id: string;
   name: string;
   nameZh: string;
-  trigger: ExtraFeeTrigger;
+  trigger: ExtraFeeTrigger | 'provider_control';
   amountTwd: number;
 }
 
@@ -187,4 +240,5 @@ export interface AdminDataResponse {
   filaments: AdminFilament[];
   pricing: PricingConfig;
   extraFees: AdminExtraFee[];
+  providerControls: AdminProviderControl[];
 }
