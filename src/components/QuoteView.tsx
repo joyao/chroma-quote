@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  Bookmark,
   Box,
   Check,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   Palette,
   Plus,
   Printer,
+  Share2,
   SlidersHorizontal,
   Trash2,
   Receipt,
@@ -25,8 +27,13 @@ import type {
   QuoteResponse,
   SupportLevel,
 } from '../../shared/types';
+import { parseMakerWorldUrl } from '../../shared/makerworld';
 import type { ParsedModel } from '../lib/meshParser';
 import { inspectMakerWorldLink, requestQuote } from '../lib/api';
+import {
+  buildMakerWorldBookmarklet,
+  buildShareableMakerWorldQuoteUrl,
+} from '../lib/bookmarklet';
 import type { Locale } from '../i18n/translations';
 import {
   formatDuration,
@@ -34,6 +41,42 @@ import {
   TRANSLATIONS,
 } from '../i18n/translations';
 import { Viewport3D } from './Viewport3D';
+
+function hexToRgb(hex: string): [number, number, number] {
+  const cleaned = hex.replace('#', '');
+  const n = parseInt(cleaned.length === 6 ? cleaned : '888888', 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function matchClosestFilament(
+  targetHex: string,
+  targetMaterial: string,
+  catalogFilaments: PublicFilament[],
+  usedIds: Set<string>
+): PublicFilament | null {
+  if (catalogFilaments.length === 0) return null;
+  const [tr, tg, tb] = hexToRgb(targetHex);
+  const normMat = targetMaterial.toUpperCase();
+
+  let best: PublicFilament | null = null;
+  let bestScore = Infinity;
+
+  for (const f of catalogFilaments) {
+    if (usedIds.has(f.id)) continue;
+    const [fr, fg, fb] = hexToRgb(f.colorHex);
+    const colorDist = Math.sqrt(
+      (tr - fr) ** 2 + (tg - fg) ** 2 + (tb - fb) ** 2
+    );
+    const matPenalty = normMat.includes(f.material) ? 0 : 90;
+    const stockPenalty = f.stockStatus === 'out_of_stock' ? 140 : 0;
+    const score = colorDist + matPenalty + stockPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      best = f;
+    }
+  }
+  return best || catalogFilaments[0];
+}
 
 interface QuoteViewProps {
   catalog: PublicCatalogResponse;
@@ -59,6 +102,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   onLoadSample,
 }) => {
   const t = TRANSLATIONS[locale];
+  const mwFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastMatched3mfRef = useRef<string | null>(null);
 
   const [sourceMode, setSourceMode] = useState<'file' | 'makerworld'>('file');
   const [mwUrlInput, setMwUrlInput] = useState('');
@@ -69,6 +114,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [mwWeightGrams, setMwWeightGrams] = useState<number>(65);
   const [mwHours, setMwHours] = useState<number>(2);
   const [mwMins, setMwMins] = useState<number>(15);
+  const [useExact3mfData, setUseExact3mfData] = useState(true);
+  const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   const [scalePercent, setScalePercent] = useState(100);
   const [quantity, setQuantity] = useState(1);
@@ -81,6 +129,81 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [selectedControls, setSelectedControls] = useState<
     Record<string, string | boolean>
   >({});
+
+  // Read URL query params (?mw=...&title=...&g=...&m=...&img=...) from Bookmarklet or shared link
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mwParam = params.get('mw');
+    if (!mwParam) return;
+    const parsed = parseMakerWorldUrl(mwParam);
+    if (!parsed) return;
+
+    const titleParam = params.get('title')?.trim();
+    const gParam = parseFloat(params.get('g') || '');
+    const mParam = parseInt(params.get('m') || '', 10);
+    const imgParam = params.get('img')?.trim();
+    const hasStats =
+      Number.isFinite(gParam) && gParam > 0 && Number.isFinite(mParam) && mParam > 0;
+
+    setSourceMode('makerworld');
+    setMwUrlInput(parsed.canonicalUrl);
+    setMwData({
+      valid: true,
+      canonicalUrl: parsed.canonicalUrl,
+      modelId: parsed.modelId,
+      profileId: parsed.profileId,
+      title: titleParam || parsed.slugTitle,
+      coverImage: imgParam && /^https?:\/\//i.test(imgParam) ? imgParam : undefined,
+      fetchedMetadata: hasStats,
+      profiles: [],
+    });
+
+    if (Number.isFinite(gParam) && gParam > 0) {
+      setMwWeightGrams(Math.round(gParam * 10) / 10);
+    }
+    if (Number.isFinite(mParam) && mParam > 0) {
+      setMwHours(Math.floor(mParam / 60));
+      setMwMins(mParam % 60);
+    }
+  }, []);
+
+  // Auto-match personal filament colors when a Bambu/MakerWorld .3mf with slice_info.config is uploaded
+  useEffect(() => {
+    const meta = model?.slicerMetadata;
+    if (!model || !meta) return;
+    const signature = `${model.fileName}:${meta.totalWeightGrams}:${meta.totalPrintSeconds}`;
+    if (lastMatched3mfRef.current === signature) return;
+    lastMatched3mfRef.current = signature;
+    setUseExact3mfData(true);
+
+    if (meta.filaments.length > 0 && catalog.filaments.length > 0) {
+      const topFilaments = meta.filaments.slice(0, 4);
+      const totalUsed =
+        topFilaments.reduce((acc, f) => acc + f.usedGrams, 0) || 1;
+      const usedIds = new Set<string>();
+      const matchedColors: ColorAllocationInput[] = [];
+
+      for (const sf of topFilaments) {
+        const match = matchClosestFilament(
+          sf.colorHex,
+          sf.type,
+          catalog.filaments,
+          usedIds
+        );
+        if (match) {
+          usedIds.add(match.id);
+          matchedColors.push({
+            filamentId: match.id,
+            sharePercent: Math.max(5, Math.round((sf.usedGrams / totalUsed) * 100)),
+          });
+        }
+      }
+
+      if (matchedColors.length > 0) {
+        onChangeColors(matchedColors);
+      }
+    }
+  }, [model, catalog.filaments, onChangeColors]);
 
   const selectControls = useMemo(
     () => (catalog.providerControls || []).filter((c) => c.type === 'select'),
@@ -132,7 +255,21 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const usingMakerWorldSpecs = Boolean(
     sourceMode === 'makerworld' && mwData && mwWeightGrams > 0 && mwTotalPrintHours > 0
   );
+  const using3mfSlicerSpecs = Boolean(
+    sourceMode === 'file' &&
+      model?.slicerMetadata &&
+      useExact3mfData &&
+      model.slicerMetadata.totalWeightGrams > 0 &&
+      model.slicerMetadata.totalPrintSeconds > 0
+  );
   const hasQuoteSource = Boolean(usingMakerWorldSpecs || model);
+
+  const bookmarkletHref = useMemo(() => {
+    if (typeof window === 'undefined') return '#';
+    return buildMakerWorldBookmarklet(
+      `${window.location.origin}${window.location.pathname}`
+    );
+  }, []);
 
   // Auto-suggest reasonable AMS swap count when switching to multicolor or loading a new model
   useEffect(() => {
@@ -208,6 +345,23 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         const activeMwProfile = mwData?.profiles.find(
           (p) => p.profileId === mwSelectedProfileId
         );
+        const directMetrics = usingMakerWorldSpecs
+          ? {
+              weightGrams: mwWeightGrams,
+              printHours: mwTotalPrintHours,
+              sourceUrl: mwData?.canonicalUrl,
+              modelTitle: mwData?.title,
+              profileName: activeMwProfile?.title,
+            }
+          : using3mfSlicerSpecs && model?.slicerMetadata
+          ? {
+              weightGrams: model.slicerMetadata.totalWeightGrams,
+              printHours: model.slicerMetadata.totalPrintSeconds / 3600,
+              sourceUrl: mwData?.canonicalUrl,
+              modelTitle: model.fileName,
+            }
+          : undefined;
+
         const res = await requestQuote({
           fileName: usingMakerWorldSpecs
             ? mwData?.title || 'MakerWorld Model'
@@ -228,17 +382,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           colorChanges: resolvedSelectedFilaments.length > 1 ? colorChanges : 0,
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
-          ...(usingMakerWorldSpecs
-            ? {
-                directMetrics: {
-                  weightGrams: mwWeightGrams,
-                  printHours: mwTotalPrintHours,
-                  sourceUrl: mwData?.canonicalUrl,
-                  modelTitle: mwData?.title,
-                  profileName: activeMwProfile?.title,
-                },
-              }
-            : {}),
+          ...(directMetrics ? { directMetrics } : {}),
         });
         if (!cancelled) setQuote(res);
       } catch (err) {
@@ -257,6 +401,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   }, [
     hasQuoteSource,
     usingMakerWorldSpecs,
+    using3mfSlicerSpecs,
     model,
     mwData,
     mwSelectedProfileId,
@@ -483,14 +628,17 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
             {mwData && (
               <>
+                {mwData.coverImage && (
+                  <img
+                    src={mwData.coverImage}
+                    alt={mwData.title}
+                    className="mw-cover-hero"
+                    id="makerworld-cover-preview"
+                  />
+                )}
+
                 <div className="mw-linked-card" id="makerworld-linked-card">
-                  {mwData.coverImage ? (
-                    <img
-                      src={mwData.coverImage}
-                      alt={mwData.title}
-                      className="mw-thumb"
-                    />
-                  ) : (
+                  {!mwData.coverImage && (
                     <div className="mw-thumb-placeholder" aria-hidden="true">
                       <Box size={24} />
                     </div>
@@ -620,26 +768,192 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   </div>
                 </div>
 
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+                  <input
+                    ref={mwFileInputRef}
+                    type="file"
+                    accept=".3mf,.stl,.obj"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        onFileSelected(file);
+                        setSourceMode('file');
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    id="btn-mw-upload-3mf"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => mwFileInputRef.current?.click()}
+                  >
+                    <Upload size={13} />
+                    <span>{t.mwUpload3mfBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-mw-copy-share-link"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const shareUrl = buildShareableMakerWorldQuoteUrl({
+                        baseUrl: `${window.location.origin}${window.location.pathname}`,
+                        mwUrl: mwData.canonicalUrl,
+                        title: mwData.title,
+                        weightGrams: mwWeightGrams,
+                        totalMinutes: mwHours * 60 + mwMins,
+                        coverImage: mwData.coverImage,
+                      });
+                      try {
+                        await navigator.clipboard.writeText(shareUrl);
+                      } catch {
+                        // fallback ignored
+                      }
+                      setCopiedShareLink(true);
+                      window.setTimeout(() => setCopiedShareLink(false), 2200);
+                    }}
+                  >
+                    {copiedShareLink ? <Check size={13} /> : <Share2 size={13} />}
+                    <span>
+                      {copiedShareLink ? t.mwCopiedShareLink : t.mwCopyShareLink}
+                    </span>
+                  </button>
+                </div>
+
                 <p style={{ margin: '10px 0 0', fontSize: 11.5, color: 'var(--ink-muted)' }}>
                   {t.mwSpecsNote}
                 </p>
               </>
             )}
+
+            {/* 1-Click Browser Bookmarklet Helper (Zero Scraping / Zero Bot Checks) */}
+            <details className="mw-bookmarklet-box" open={!mwData}>
+              <summary>
+                <Bookmark size={14} />
+                <span>{t.mwBookmarkletTitle}</span>
+              </summary>
+              <p style={{ margin: '8px 0 10px', fontSize: 12, color: 'var(--ink-secondary)' }}>
+                {t.mwBookmarkletDesc}
+              </p>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <a
+                  href={bookmarkletHref}
+                  className="bookmarklet-pill"
+                  id="link-mw-bookmarklet"
+                  onClick={(e) => e.preventDefault()}
+                  title="Drag this button to your bookmarks bar"
+                >
+                  {t.mwBookmarkletDrag}
+                </a>
+                <button
+                  type="button"
+                  id="btn-copy-bookmarklet"
+                  className="btn btn-secondary btn-sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(bookmarkletHref);
+                    } catch {
+                      // fallback ignored
+                    }
+                    setCopiedBookmarklet(true);
+                    window.setTimeout(() => setCopiedBookmarklet(false), 2400);
+                  }}
+                >
+                  {copiedBookmarklet ? <Check size={13} /> : <Copy size={13} />}
+                  <span>
+                    {copiedBookmarklet
+                      ? t.mwBookmarkletCopied
+                      : t.mwBookmarkletCopy}
+                  </span>
+                </button>
+              </div>
+            </details>
           </div>
         ) : (
-          <Viewport3D
-            model={model}
-            selectedFilaments={resolvedSelectedFilaments}
-            scalePercent={scalePercent}
-            printer={catalog.printer}
-            fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
-            scaledDimensionsMm={quote?.scaledDimensionsMm || null}
-            parsing={parsing}
-            error={parseError}
-            locale={locale}
-            onFileSelected={onFileSelected}
-            onLoadSample={onLoadSample}
-          />
+          <>
+            <Viewport3D
+              model={model}
+              selectedFilaments={resolvedSelectedFilaments}
+              scalePercent={scalePercent}
+              printer={catalog.printer}
+              fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
+              scaledDimensionsMm={quote?.scaledDimensionsMm || null}
+              parsing={parsing}
+              error={parseError}
+              locale={locale}
+              onFileSelected={onFileSelected}
+              onLoadSample={onLoadSample}
+            />
+
+            {model?.slicerMetadata && (
+              <div className="bambu-3mf-banner" id="bambu-3mf-metadata-banner">
+                <div className="bambu-3mf-header">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <CheckCircle2 size={15} />
+                    <span>{t.bambu3mfTitle}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 12 }}>
+                    {model.slicerMetadata.totalWeightGrams}g ·{' '}
+                    {formatDuration(
+                      model.slicerMetadata.totalPrintSeconds / 3600,
+                      locale
+                    )}{' '}
+                    · {model.slicerMetadata.plateCount} {t.bambu3mfPlates}
+                  </span>
+                </div>
+
+                {model.slicerMetadata.filaments.length > 0 && (
+                  <div className="bambu-3mf-pills">
+                    {model.slicerMetadata.filaments.map((f, idx) => (
+                      <span
+                        key={idx}
+                        className="badge"
+                        style={{
+                          background: 'rgba(255,255,255,0.85)',
+                          color: 'var(--ink-primary)',
+                          border: '1px solid rgba(21,128,61,0.2)',
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: 3,
+                            backgroundColor: f.colorHex,
+                            border: '1px solid rgba(0,0,0,0.2)',
+                            display: 'inline-block',
+                          }}
+                        />
+                        <span className="mono">
+                          {f.type} {f.usedGrams}g
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 7,
+                    fontSize: 12,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    id="checkbox-use-exact-3mf"
+                    type="checkbox"
+                    checked={useExact3mfData}
+                    onChange={(e) => setUseExact3mfData(e.target.checked)}
+                    style={{ accentColor: 'var(--ok)' }}
+                  />
+                  <span>{t.bambu3mfToggle}</span>
+                </label>
+              </div>
+            )}
+          </>
         )}
 
         {/* Quick Filament Swatch Strip right under the 3D viewport / MakerWorld panel */}

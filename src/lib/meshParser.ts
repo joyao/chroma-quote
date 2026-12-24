@@ -1,6 +1,21 @@
 import JSZip from 'jszip';
 import * as THREE from 'three';
 
+export interface Slicer3mfFilament {
+  slotId: string;
+  type: string;
+  colorHex: string;
+  usedGrams: number;
+}
+
+export interface Slicer3mfMetadata {
+  source: 'bambu-3mf';
+  totalWeightGrams: number;
+  totalPrintSeconds: number;
+  plateCount: number;
+  filaments: Slicer3mfFilament[];
+}
+
 export interface ParsedModel {
   fileName: string;
   format: 'STL' | '3MF' | 'OBJ' | 'SAMPLE';
@@ -13,6 +28,7 @@ export interface ParsedModel {
     z: number;
   };
   triangleCount: number;
+  slicerMetadata?: Slicer3mfMetadata;
 }
 
 function finalizeGeometry(
@@ -450,7 +466,149 @@ async function parse3mfBuffer(
     }
   }
 
-  return finalizeGeometry(new Float32Array(allPositions), fileName, '3MF');
+function normalizeHexColor(raw: string | null | undefined): string {
+  if (!raw) return '#888888';
+  const cleaned = raw.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) return `#${cleaned.toUpperCase()}`;
+  if (/^[0-9a-fA-F]{8}$/.test(cleaned)) {
+    return `#${cleaned.slice(0, 6).toUpperCase()}`;
+  }
+  return '#888888';
+}
+
+async function extractBambu3mfMetadata(
+  zip: JSZip,
+  domParser: DOMParser
+): Promise<Slicer3mfMetadata | undefined> {
+  const fileNames = Object.keys(zip.files);
+
+  // 1. Primary source: Metadata/slice_info.config (Bambu Studio / OrcaSlicer / MakerWorld)
+  const sliceInfoPath = fileNames.find((f) =>
+    f.toLowerCase().endsWith('metadata/slice_info.config')
+  );
+  if (sliceInfoPath) {
+    try {
+      const xmlText = await zip.files[sliceInfoPath].async('text');
+      const doc = domParser.parseFromString(xmlText, 'application/xml');
+      const plateEls = doc.getElementsByTagName('plate');
+
+      let totalWeight = 0;
+      let totalSeconds = 0;
+      let plateCount = 0;
+      const filamentAccum = new Map<string, Slicer3mfFilament>();
+
+      for (let i = 0; i < plateEls.length; i++) {
+        const plate = plateEls[i];
+        let plateWeight = 0;
+        let platePrediction = 0;
+
+        const metaEls = plate.getElementsByTagName('metadata');
+        for (let m = 0; m < metaEls.length; m++) {
+          const key = (metaEls[m].getAttribute('key') || '').toLowerCase();
+          const val = parseFloat(metaEls[m].getAttribute('value') || '0');
+          if (!Number.isFinite(val)) continue;
+          if (key === 'weight') plateWeight = val;
+          else if (key === 'prediction') platePrediction = val;
+        }
+
+        const filEls = plate.getElementsByTagName('filament');
+        let filamentWeightSum = 0;
+        for (let f = 0; f < filEls.length; f++) {
+          const el = filEls[f];
+          const usedG = parseFloat(el.getAttribute('used_g') || '0');
+          if (!Number.isFinite(usedG) || usedG <= 0) continue;
+          filamentWeightSum += usedG;
+
+          const slotId = el.getAttribute('id') || String(f + 1);
+          const type = (el.getAttribute('type') || 'PLA').toUpperCase();
+          const colorHex = normalizeHexColor(el.getAttribute('color'));
+          const key = `${slotId}:${type}:${colorHex}`;
+          const prev = filamentAccum.get(key);
+          if (prev) {
+            prev.usedGrams = Math.round((prev.usedGrams + usedG) * 10) / 10;
+          } else {
+            filamentAccum.set(key, {
+              slotId,
+              type,
+              colorHex,
+              usedGrams: Math.round(usedG * 10) / 10,
+            });
+          }
+        }
+
+        const effectivePlateWeight = plateWeight > 0 ? plateWeight : filamentWeightSum;
+        if (effectivePlateWeight > 0 || platePrediction > 0) {
+          plateCount++;
+          totalWeight += effectivePlateWeight;
+          totalSeconds += platePrediction;
+        }
+      }
+
+      if (totalWeight > 0 || totalSeconds > 0) {
+        return {
+          source: 'bambu-3mf',
+          totalWeightGrams: Math.round(totalWeight * 10) / 10,
+          totalPrintSeconds: Math.round(totalSeconds),
+          plateCount: Math.max(1, plateCount),
+          filaments: Array.from(filamentAccum.values()).sort(
+            (a, b) => b.usedGrams - a.usedGrams
+          ),
+        };
+      }
+    } catch {
+      // fall through to plate_*.json check
+    }
+  }
+
+  // 2. Fallback: Metadata/plate_*.json
+  const plateJsonPaths = fileNames.filter((f) =>
+    /metadata\/plate_\d+\.json$/i.test(f)
+  );
+  if (plateJsonPaths.length > 0) {
+    let totalWeight = 0;
+    let totalSeconds = 0;
+    let plateCount = 0;
+    for (const p of plateJsonPaths) {
+      try {
+        const parsed = JSON.parse(await zip.files[p].async('text')) as {
+          weight?: number;
+          prediction?: number;
+        };
+        const w = Number(parsed.weight || 0);
+        const s = Number(parsed.prediction || 0);
+        if (w > 0 || s > 0) {
+          plateCount++;
+          totalWeight += w;
+          totalSeconds += s;
+        }
+      } catch {
+        // ignore invalid plate json
+      }
+    }
+    if (totalWeight > 0 || totalSeconds > 0) {
+      return {
+        source: 'bambu-3mf',
+        totalWeightGrams: Math.round(totalWeight * 10) / 10,
+        totalPrintSeconds: Math.round(totalSeconds),
+        plateCount: Math.max(1, plateCount),
+        filaments: [],
+      };
+    }
+  }
+
+  return undefined;
+}
+
+  const parsedModel = finalizeGeometry(
+    new Float32Array(allPositions),
+    fileName,
+    '3MF'
+  );
+  const slicerMetadata = await extractBambu3mfMetadata(zip, domParser);
+  if (slicerMetadata) {
+    parsedModel.slicerMetadata = slicerMetadata;
+  }
+  return parsedModel;
 }
 
 export async function parseModelFile(file: File): Promise<ParsedModel> {
