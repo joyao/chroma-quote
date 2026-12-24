@@ -32,7 +32,7 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 - **Printed Stock (Ready-to-Ship Storage)**: Public catalog of finished, in-stock prints with category filters, in-stock toggle, multi-color or photo previews, dimensions, selling price (`NT$`), live quantity badges, and one-click **Copy Order Inquiry** (while keeping internal manufacturing costs and storage bin locations private in Admin Studio).
 - **Weighted Per-Color AMS Purge**: Every color swap is charged to the **incoming** filament at **its own price per kg**, scaled by a color-transition flush factor (dark → light flushes ≈ 2.1× more than light → dark). Prime-tower grams are split across colors. For sliced `.3mf` files, the slicer's per-slot grams (which already include flush) are used as-is.
 - **Plate Consolidation**: When a multi-plate `.3mf` fits on fewer plates (or several copies fit on one plate), the quote can re-plan plates and recalculate swaps, purge and print time; toggle it off to keep the original plate layout.
-- **Promo Codes / Coupons**: Customers can enter a promo code in the quote panel. Codes are validated **server-side only** (percent or fixed NT$ off, optional minimum order, max discount cap and expiry date); the coupon list never appears in the public catalog. Demo codes: `WELCOME10` (10% off, min NT$150, cap NT$150) and `FRIEND50` (NT$50 off orders ≥ NT$250).
+- **Promo Codes / Coupons**: Customers can enter a promo code in the quote panel. Codes are validated **server-side only** (percent or fixed NT$ off, optional minimum order, max discount cap and expiry date); the coupon list never appears in the public catalog. Coupons can also **waive selected add-ons** (extra fees or provider-controlled parameters such as sanding or packaging upgrades): the waived charge is removed from the full pricing chain, including its failure-buffer and margin share. Demo codes: `WELCOME10` (10% off, min NT$150, cap NT$150), `FRIEND50` (NT$50 off orders ≥ NT$250) and `FREEFINISH` (waives fine sanding + packaging upgrade).
 - **Spool Inventory Alerts**: Checks required filament weight (including AMS purge waste) against private spool balances and warns when a print exceeds remaining grams.
 - **Transparent Price Breakdown**: Computes material cost, AMS purge waste, electricity, machine wear/depreciation, setup fee, custom extra fees, failure-rate buffer, studio margin, and minimum order floor — with one-click **Copy Summary** (formatted for Line, Discord, email) and **Print / Save PDF**.
 - **Mobile-First & Bilingual**: Compact mobile header, 4-tab bottom navigation bar, sticky live quote dock, card-based Admin tables, and built-in **English / Traditional Chinese (`繁體中文`)** toggle.
@@ -43,7 +43,7 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 - **Printer & Pricing Rules**: Customize printer name, build volume (`X/Y/Z mm`), average wattage, electricity rate, machine hourly rate, setup fee, waste %, failure buffer %, profit margin %, minimum order price, AMS purge parameters, and public breakdown visibility.
 - **Provider-Controlled Print Parameters & Add-ons**: Create custom dropdown selectors (e.g., Nozzle Size `0.4mm / 0.2mm +extra`, Build Plate Texture, Packaging) and paid toggle add-ons (e.g., Top Surface Ironing) with fixed or percentage surcharges and print-time multipliers.
 - **Extra Fee Rules**: Configure automatic surcharges (always, supports enabled, AMS multicolor, large prints) or customer-selectable services (rush queue, sanding/finishing).
-- **Coupons**: Create, edit, enable/disable and delete promo codes (percent or fixed amount, minimum order, max discount, expiry date, private notes).
+- **Coupons**: Create, edit, enable/disable and delete promo codes (percent or fixed amount, minimum order, max discount, expiry date, add-ons to waive, private notes).
 
 ---
 
@@ -146,7 +146,7 @@ Open your live site, switch to **Admin Studio**, sign in with your `ADMIN_PASSWO
 - Your **personal filament catalog** (colors, finishes, real spool purchase costs, remaining grams, AMS slots)
 - Your **ready-to-ship printed stock** (prices, private costs, shelf locations, stock quantities)
 - Your **custom print controls & extra fee rules**
-- Your **promo codes** (disable or delete the demo `WELCOME10` / `FRIEND50` codes if you don't want them)
+- Your **promo codes** (disable or delete the demo `WELCOME10` / `FRIEND50` / `FREEFINISH` codes if you don't want them)
 
 ---
 
@@ -175,7 +175,7 @@ chroma-quote/
 │   └── styles/index.css      # Responsive studio design system & print stylesheet
 ├── worker/                   # Private Cloudflare Worker + D1 SQLite backend
 │   ├── wrangler.toml
-│   ├── migrations/           # 0001_init.sql .. 0006_coupons.sql
+│   ├── migrations/           # 0001_init.sql .. 0007_coupon_waived_fees.sql
 │   └── src/index.ts
 ├── server/localApiPlugin.ts  # Local Node SQLite bridge for Vite dev server
 └── .github/workflows/        # Automated GitHub Pages deployment

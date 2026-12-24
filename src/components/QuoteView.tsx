@@ -822,8 +822,15 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         return quote.appliedCoupon
           ? t.couponApplied
               .replace('{label}', locale === 'zh-TW' ? quote.appliedCoupon.labelZh : quote.appliedCoupon.label)
-              .replace('{amount}', formatTwd(quote.appliedCoupon.discountTwd))
+              .replace('{amount}', formatTwd(quote.appliedCoupon.discountTwd)) +
+              (quote.appliedCoupon.waivedFees && quote.appliedCoupon.waivedFees.length > 0
+                ? `${t.couponWaivedSuffix}${quote.appliedCoupon.waivedFees
+                    .map((w) => (locale === 'zh-TW' ? w.nameZh : w.name))
+                    .join('、')}${locale === 'zh-TW' ? '）' : ')'}`
+                : '')
           : null;
+      case 'not_applicable':
+        return t.couponNotApplicable;
       case 'expired':
         return t.couponExpired;
       case 'min_order_not_met':
@@ -919,7 +926,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         ? quote.appliedExtraFees
             .map(
               (fee) =>
-                `  • ${locale === 'zh-TW' ? fee.nameZh : fee.name}: ${formatTwd(fee.amountTwd)}`
+                `  • ${locale === 'zh-TW' ? fee.nameZh : fee.name}: ${formatTwd(fee.amountTwd)}${
+                  fee.waived ? ` (${t.couponWaivedBadge})` : ''
+                }`
             )
             .join('\n')
         : '';
@@ -2750,8 +2759,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                             <td>{formatTwd(quote.breakdown.extraFeesTwd)}</td>
                           </tr>
                           {quote.appliedExtraFees.map((fee) => (
-                            <tr key={fee.id} className="breakdown-subrow">
-                              <td>└ {locale === 'zh-TW' ? fee.nameZh : fee.name}</td>
+                            <tr key={fee.id} className={`breakdown-subrow ${fee.waived ? 'fee-waived' : ''}`}>
+                              <td>
+                                └ {locale === 'zh-TW' ? fee.nameZh : fee.name}
+                                {fee.waived && <span className="fee-waived-badge">{t.couponWaivedBadge}</span>}
+                              </td>
                               <td>{formatTwd(fee.amountTwd)}</td>
                             </tr>
                           ))}

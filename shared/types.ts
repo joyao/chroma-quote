@@ -280,6 +280,19 @@ export interface AdminCoupon {
   expiresAt?: string | null;
   enabled: boolean;
   notes: string;
+  /**
+   * Extra fee IDs and/or provider control IDs this coupon waives (removes) when they are
+   * applied to the quote — e.g. free sanding, free gift packaging, free 0.2mm nozzle upgrade.
+   * Can be combined with a percent / fixed value (set value to 0 for a waive-only coupon).
+   */
+  waivedFeeIds?: string[];
+}
+
+export interface WaivedFee {
+  id: string;
+  name: string;
+  nameZh: string;
+  amountTwd: number;
 }
 
 export interface AppliedCoupon {
@@ -287,9 +300,18 @@ export interface AppliedCoupon {
   label: string;
   labelZh: string;
   discountTwd: number;
+  /** Portion of the discount coming from waived add-ons (incl. their buffer & margin share) */
+  waivedDiscountTwd?: number;
+  waivedFees?: WaivedFee[];
 }
 
-export type CouponStatus = 'applied' | 'invalid' | 'min_order_not_met' | 'expired';
+export type CouponStatus =
+  | 'applied'
+  | 'invalid'
+  | 'min_order_not_met'
+  | 'expired'
+  /** Waive-only coupon, but none of its add-ons are selected in this quote */
+  | 'not_applicable';
 
 export interface PerColorUsage {
   filamentId: string;
@@ -316,6 +338,8 @@ export interface AppliedExtraFee {
   nameZh: string;
   trigger: ExtraFeeTrigger | 'provider_control';
   amountTwd: number;
+  /** True when the applied coupon removes this add-on */
+  waived?: boolean;
 }
 
 export interface QuoteBreakdown {

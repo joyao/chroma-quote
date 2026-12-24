@@ -508,6 +508,7 @@ export const DEFAULT_COUPONS: AdminCoupon[] = [
     expiresAt: null,
     enabled: true,
     notes: 'Default public welcome promo (capped at NT$150)',
+    waivedFeeIds: [],
   },
   {
     id: 'coupon-friend50',
@@ -521,5 +522,20 @@ export const DEFAULT_COUPONS: AdminCoupon[] = [
     expiresAt: null,
     enabled: true,
     notes: 'Fixed NT$50 discount for orders >= NT$250',
+    waivedFeeIds: [],
+  },
+  {
+    id: 'coupon-freefinish',
+    code: 'FREEFINISH',
+    label: 'Free Sanding & Packaging',
+    labelZh: '免費打磨＋包裝升級',
+    mode: 'fixed',
+    value: 0,
+    minOrderTwd: 0,
+    maxDiscountTwd: null,
+    expiresAt: null,
+    enabled: true,
+    notes: 'Waives the sanding/finishing service and packaging surcharge when selected',
+    waivedFeeIds: ['fee-post-sanding', 'ctrl-packaging'],
   },
 ];

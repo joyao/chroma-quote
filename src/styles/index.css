@@ -2152,3 +2152,51 @@ textarea {
   font-weight: 700;
   letter-spacing: 0.05em;
 }
+
+.coupon-waiver-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.coupon-waiver-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  cursor: pointer;
+  background: #fff;
+}
+
+.coupon-waiver-item input {
+  margin-top: 3px;
+}
+
+.coupon-waiver-item.checked {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.breakdown-subrow.fee-waived td:last-child {
+  text-decoration: line-through;
+  color: var(--ink-muted);
+}
+
+.fee-waived-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.breakdown-table td:last-child {
+  white-space: nowrap;
+  padding-left: 10px;
+}

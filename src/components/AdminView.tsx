@@ -103,6 +103,7 @@ const EMPTY_COUPON: AdminCoupon = {
   expiresAt: null,
   enabled: true,
   notes: '',
+  waivedFeeIds: [],
 };
 
 const EMPTY_FEE: AdminExtraFee = {
@@ -726,6 +727,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 <div className="field">
                   <label className="field-label">
                     {editingCoupon.mode === 'percent' ? t.couponValuePercent : t.couponValueFixed}
+                    <span style={{ fontWeight: 400, color: 'var(--ink-muted)' }}> {t.couponValueZeroHint}</span>
                   </label>
                   <input
                     className="input mono"
@@ -785,6 +787,52 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     value={editingCoupon.notes}
                     onChange={(e) => setEditingCoupon({ ...editingCoupon, notes: e.target.value })}
                   />
+                </div>
+              </div>
+
+              <div className="field" id="coupon-waiver-list" style={{ marginBottom: 12 }}>
+                <label className="field-label">{t.couponWaiveField}</label>
+                <p style={{ margin: '0 0 8px', fontSize: 12, color: 'var(--ink-muted)', lineHeight: 1.45 }}>
+                  {t.couponWaiveHint}
+                </p>
+                <div className="coupon-waiver-grid">
+                  {[
+                    ...adminData.extraFees.map((f) => ({
+                      id: f.id,
+                      label: locale === 'zh-TW' ? f.nameZh : f.name,
+                      meta: `${f.mode === 'percent' ? `${f.amount}%` : formatTwd(f.amount)} · ${t.tabExtraFees}`,
+                    })),
+                    ...(adminData.providerControls || []).map((c) => ({
+                      id: c.id,
+                      label: locale === 'zh-TW' ? c.nameZh : c.name,
+                      meta:
+                        c.type === 'toggle'
+                          ? `${c.toggleMode === 'percent' ? `${c.toggleAmount}%` : formatTwd(c.toggleAmount || 0)} · ${t.tabControls}`
+                          : `${t.couponWaiveAllOptions} · ${t.tabControls}`,
+                    })),
+                  ].map((item) => {
+                    const checked = (editingCoupon.waivedFeeIds || []).includes(item.id);
+                    return (
+                      <label key={item.id} className={`coupon-waiver-item ${checked ? 'checked' : ''}`}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const current = new Set(editingCoupon.waivedFeeIds || []);
+                            if (e.target.checked) current.add(item.id);
+                            else current.delete(item.id);
+                            setEditingCoupon({ ...editingCoupon, waivedFeeIds: Array.from(current) });
+                          }}
+                        />
+                        <span>
+                          <span style={{ fontWeight: 500 }}>{item.label}</span>
+                          <span style={{ display: 'block', fontSize: 11, color: 'var(--ink-muted)' }}>
+                            {item.meta}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -853,10 +901,28 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         {locale === 'zh-TW' ? c.labelZh : c.label}
                       </div>
                     </td>
-                    <td data-label={t.couponDiscountCol} className="mono">
-                      {c.mode === 'percent'
-                        ? `${c.value}%${c.maxDiscountTwd ? ` (≤ ${formatTwd(c.maxDiscountTwd)})` : ''}`
-                        : `-${formatTwd(c.value)}`}
+                    <td data-label={t.couponDiscountCol}>
+                      {(c.value > 0 || !(c.waivedFeeIds || []).length) && (
+                        <div className="mono">
+                          {c.mode === 'percent'
+                            ? `${c.value}%${c.maxDiscountTwd ? ` (≤ ${formatTwd(c.maxDiscountTwd)})` : ''}`
+                            : `-${formatTwd(c.value)}`}
+                        </div>
+                      )}
+                      {(c.waivedFeeIds || []).length > 0 && (
+                        <div style={{ fontSize: 11.5, color: 'var(--ok)', marginTop: 2 }}>
+                          {t.couponWaivesPrefix}
+                          {(c.waivedFeeIds || [])
+                            .map((id) => {
+                              const fee = adminData.extraFees.find((f) => f.id === id);
+                              if (fee) return locale === 'zh-TW' ? fee.nameZh : fee.name;
+                              const ctrl = (adminData.providerControls || []).find((x) => x.id === id);
+                              if (ctrl) return locale === 'zh-TW' ? ctrl.nameZh : ctrl.name;
+                              return id;
+                            })
+                            .join('、')}
+                        </div>
+                      )}
                     </td>
                     <td data-label={t.couponMinOrderField} className="mono">
                       {c.minOrderTwd > 0 ? formatTwd(c.minOrderTwd) : '—'}

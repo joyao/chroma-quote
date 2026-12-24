@@ -15,6 +15,7 @@ import type {
   QuoteRequest,
   QuoteResponse,
   StockStatus,
+  WaivedFee,
 } from './types';
 
 export function deriveStockStatus(filament: {
@@ -608,7 +609,25 @@ export function calculateServerQuote(
   const totalBeforeDiscountTwd = minOrderApplied
     ? roundMoney(pricing.minOrderPriceTwd)
     : subtotalBeforeMinTwd;
-  const couponResult = evaluateCoupon(req.couponCode, totalBeforeDiscountTwd, coupons);
+
+  // Same pricing chain with some add-ons removed (used by coupons that waive add-ons)
+  const totalWithoutFees = (waivedRawTotal: number): number => {
+    const prod = baseProductionCost + Math.max(0, extraFeesRaw - waivedRawTotal);
+    const withBuffer = prod * (1 + Math.max(0, pricing.failureBufferPercent) / 100);
+    const sub = roundMoney(withBuffer * (1 + Math.max(0, pricing.profitMarginPercent) / 100));
+    return sub < pricing.minOrderPriceTwd ? roundMoney(pricing.minOrderPriceTwd) : sub;
+  };
+  const couponResult = evaluateCoupon(
+    req.couponCode,
+    totalBeforeDiscountTwd,
+    coupons,
+    appliedExtraFees,
+    totalWithoutFees
+  );
+  const waivedIdSet = new Set((couponResult.appliedCoupon?.waivedFees || []).map((w) => w.id));
+  for (const fee of appliedExtraFees) {
+    if (waivedIdSet.has(fee.id)) fee.waived = true;
+  }
   const discountTwd = couponResult.appliedCoupon?.discountTwd ?? 0;
   const totalTwd = roundMoney(Math.max(0, totalBeforeDiscountTwd - discountTwd));
   const unitPriceTwd = roundMoney(totalTwd / quantity);
@@ -666,11 +685,22 @@ function couponExpired(expiresAt: string | null | undefined, now: Date): boolean
   return Number.isFinite(ts) && ts < now.getTime();
 }
 
-/** Validate a coupon code against the private coupon list (case-insensitive). */
+/** True when a waiver ID matches an applied fee (provider select options are "ctrlId:optId"). */
+function waiverMatches(waiverId: string, feeId: string): boolean {
+  return feeId === waiverId || feeId.startsWith(`${waiverId}:`);
+}
+
+/**
+ * Validate a coupon code against the private coupon list (case-insensitive).
+ * Discount = waived add-ons (removed from the full pricing chain, so their failure-buffer and
+ * margin share disappears too) + percent / fixed value applied to the remaining total.
+ */
 export function evaluateCoupon(
   code: string | undefined,
   totalTwd: number,
   coupons: AdminCoupon[],
+  appliedFees: AppliedExtraFee[] = [],
+  totalWithoutFees?: (waivedRawTotal: number) => number,
   now: Date = new Date()
 ): {
   appliedCoupon?: AppliedCoupon;
@@ -685,19 +715,40 @@ export function evaluateCoupon(
   if (totalTwd < minOrder) {
     return { fields: { couponStatus: 'min_order_not_met', couponMinOrderTwd: minOrder } };
   }
+
+  // 1) Waived add-ons
+  const waiverIds = (coupon.waivedFeeIds || []).map(String).filter(Boolean);
+  const waivedFees: WaivedFee[] = appliedFees
+    .filter((f) => waiverIds.some((w) => waiverMatches(w, f.id)))
+    .map((f) => ({ id: f.id, name: f.name, nameZh: f.nameZh, amountTwd: f.amountTwd }));
+  const waivedRaw = waivedFees.reduce((acc, f) => acc + f.amountTwd, 0);
+  const totalAfterWaive =
+    waivedRaw > 0 && totalWithoutFees
+      ? Math.min(totalTwd, totalWithoutFees(waivedRaw))
+      : Math.max(0, totalTwd - waivedRaw);
+  const waivedDiscount = roundMoney(Math.max(0, totalTwd - totalAfterWaive));
+
+  // 2) Percent / fixed value on the remaining total
   const value = Math.max(0, Number(coupon.value) || 0);
-  let discount =
-    coupon.mode === 'percent' ? (totalTwd * Math.min(100, value)) / 100 : value;
+  let valueDiscount =
+    coupon.mode === 'percent' ? (totalAfterWaive * Math.min(100, value)) / 100 : value;
   if (coupon.mode === 'percent' && coupon.maxDiscountTwd != null && coupon.maxDiscountTwd > 0) {
-    discount = Math.min(discount, coupon.maxDiscountTwd);
+    valueDiscount = Math.min(valueDiscount, coupon.maxDiscountTwd);
   }
-  discount = roundMoney(Math.max(0, Math.min(totalTwd, discount)));
-  if (discount <= 0) return { fields: { couponStatus: 'invalid' } };
+  valueDiscount = Math.max(0, Math.min(totalAfterWaive, valueDiscount));
+
+  const discount = roundMoney(Math.min(totalTwd, waivedDiscount + valueDiscount));
+  if (discount <= 0) {
+    return {
+      fields: { couponStatus: waiverIds.length > 0 && value <= 0 ? 'not_applicable' : 'invalid' },
+    };
+  }
   const appliedCoupon: AppliedCoupon = {
     code: coupon.code.trim().toUpperCase(),
     label: coupon.label,
     labelZh: coupon.labelZh,
     discountTwd: discount,
+    ...(waivedFees.length > 0 ? { waivedDiscountTwd: waivedDiscount, waivedFees } : {}),
   };
   return { appliedCoupon, fields: { appliedCoupon, couponStatus: 'applied' } };
 }

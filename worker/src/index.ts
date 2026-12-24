@@ -307,6 +307,7 @@ interface CouponRow {
   expires_at: string | null;
   enabled: number;
   notes: string;
+  waived_fee_ids_json?: string | null;
 }
 
 function mapCouponRow(row: CouponRow): AdminCoupon {
@@ -325,7 +326,17 @@ function mapCouponRow(row: CouponRow): AdminCoupon {
     expiresAt: row.expires_at || null,
     enabled: Boolean(row.enabled),
     notes: row.notes || '',
+    waivedFeeIds: parseStringArray(row.waived_fee_ids_json),
   };
+}
+
+function parseStringArray(json: string | null | undefined): string[] {
+  try {
+    const parsed = JSON.parse(json || '[]');
+    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
 }
 
 async function loadState(db: D1DatabaseLike) {
@@ -948,8 +959,8 @@ export default {
           await env.DB.prepare(
             `INSERT INTO coupons (
               id, code, label, label_zh, mode, value, min_order_twd, max_discount_twd,
-              expires_at, enabled, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              expires_at, enabled, notes, waived_fee_ids_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               code=excluded.code,
               label=excluded.label,
@@ -960,7 +971,8 @@ export default {
               max_discount_twd=excluded.max_discount_twd,
               expires_at=excluded.expires_at,
               enabled=excluded.enabled,
-              notes=excluded.notes`
+              notes=excluded.notes,
+              waived_fee_ids_json=excluded.waived_fee_ids_json`
           )
             .bind(
               id,
@@ -973,7 +985,12 @@ export default {
               maxDiscount,
               c.expiresAt ? String(c.expiresAt).trim() || null : null,
               c.enabled ? 1 : 0,
-              c.notes || ''
+              c.notes || '',
+              JSON.stringify(
+                Array.isArray(c.waivedFeeIds)
+                  ? Array.from(new Set(c.waivedFeeIds.map(String).filter(Boolean))).slice(0, 50)
+                  : []
+              )
             )
             .run();
           const state = await loadState(env.DB);
