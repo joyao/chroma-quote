@@ -162,6 +162,35 @@ export interface ColorAllocationInput {
   sharePercent: number;
 }
 
+export interface MakerWorldProfileSummary {
+  profileId: string;
+  title: string;
+  weightGrams: number;
+  printSeconds: number;
+  plateCount: number;
+  filamentCount: number;
+}
+
+export interface MakerWorldInspectResponse {
+  valid: boolean;
+  canonicalUrl: string;
+  modelId: string;
+  profileId?: string;
+  title: string;
+  coverImage?: string;
+  fetchedMetadata: boolean;
+  blockedByHost?: boolean;
+  profiles: MakerWorldProfileSummary[];
+}
+
+export interface DirectSlicerMetrics {
+  weightGrams: number;
+  printHours: number;
+  sourceUrl?: string;
+  modelTitle?: string;
+  profileName?: string;
+}
+
 export interface QuoteRequest {
   fileName: string;
   volumeCm3: number;
@@ -181,6 +210,7 @@ export interface QuoteRequest {
   colorChanges: number;
   selectedExtraFeeIds: string[];
   selectedControls?: Record<string, string | boolean>;
+  directMetrics?: DirectSlicerMetrics;
 }
 
 export interface PerColorUsage {

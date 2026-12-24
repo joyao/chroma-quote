@@ -124,17 +124,23 @@ export function calculateServerQuote(
   const infillPct = Math.max(0, Math.min(100, req.infillPercent ?? 15));
   const wallLoops = Math.max(1, Math.min(8, Math.round(req.wallLoops || 3)));
 
-  // Scaled geometry
+  const direct = req.directMetrics;
+  const useDirectMetrics = Boolean(
+    direct && direct.weightGrams > 0 && direct.printHours > 0
+  );
+
+  // Scaled geometry (only checked when 3D mesh dimensions are present)
   const scaledDimensionsMm = {
     x: roundOneDecimal(req.dimensionsMm.x * scale),
     y: roundOneDecimal(req.dimensionsMm.y * scale),
     z: roundOneDecimal(req.dimensionsMm.z * scale),
   };
 
-  const fitsBuildPlate =
-    scaledDimensionsMm.x <= pricing.buildVolumeX &&
-    scaledDimensionsMm.y <= pricing.buildVolumeY &&
-    scaledDimensionsMm.z <= pricing.buildVolumeZ;
+  const fitsBuildPlate = useDirectMetrics
+    ? true
+    : scaledDimensionsMm.x <= pricing.buildVolumeX &&
+      scaledDimensionsMm.y <= pricing.buildVolumeY &&
+      scaledDimensionsMm.z <= pricing.buildVolumeZ;
 
   // Volume scales by s^3, surface area scales by s^2
   const scaledVolumeCm3 = Math.max(0.05, req.volumeCm3 * scale * scale * scale);
@@ -179,18 +185,23 @@ export function calculateServerQuote(
     ? Math.max(activeColors.length - 1, Math.min(2000, Math.round(req.colorChanges || 0)))
     : 0;
 
-  const batchPlates = Math.max(
-    1,
-    Math.ceil(
-      (quantity * Math.max(1, scaledDimensionsMm.x * scaledDimensionsMm.y)) /
-        (pricing.buildVolumeX * pricing.buildVolumeY * 0.65)
-    )
-  );
+  const batchPlates = useDirectMetrics
+    ? quantity
+    : Math.max(
+        1,
+        Math.ceil(
+          (quantity * Math.max(1, scaledDimensionsMm.x * scaledDimensionsMm.y)) /
+            (pricing.buildVolumeX * pricing.buildVolumeY * 0.65)
+        )
+      );
 
-  const totalPurgeGramsAllColors = isMulticolor
-    ? (effectiveSwaps * pricing.amsPurgeGramsPerSwap + pricing.amsPrimeTowerGrams) *
-      batchPlates
-    : 0;
+  // In MakerWorld direct-spec mode, MakerWorld's reported total weight already includes its sliced purge/tower,
+  // unless user explicitly configures extra swaps beyond 0 in our calculator.
+  const totalPurgeGramsAllColors =
+    isMulticolor && !useDirectMetrics
+      ? (effectiveSwaps * pricing.amsPurgeGramsPerSwap + pricing.amsPrimeTowerGrams) *
+        batchPlates
+      : 0;
 
   const wasteMultiplier = 1 + Math.max(0, pricing.wasteFactorPercent) / 100;
 
@@ -202,11 +213,13 @@ export function calculateServerQuote(
 
   const perColorUsage: PerColorUsage[] = activeColors.map(({ filament, sharePercent }) => {
     const share = sharePercent / totalShare;
-    const modelGrams =
-      singlePartPlasticCm3 * share * filament.densityGPerCm3 * quantity;
-    const purgeGrams = isMulticolor
-      ? totalPurgeGramsAllColors / activeColors.length
-      : 0;
+    const modelGrams = useDirectMetrics
+      ? Math.max(0.5, direct!.weightGrams) * share * quantity
+      : singlePartPlasticCm3 * share * filament.densityGPerCm3 * quantity;
+    const purgeGrams =
+      isMulticolor && !useDirectMetrics
+        ? totalPurgeGramsAllColors / activeColors.length
+        : 0;
     const wasteGrams = modelGrams * (wasteMultiplier - 1);
     const totalGrams = modelGrams + wasteGrams + purgeGrams;
 
@@ -305,23 +318,30 @@ export function calculateServerQuote(
   }
 
   // Print time estimation
-  const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
-  const supportTimeFactor =
-    req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
-  const effectiveFlowMm3PerSec = Math.max(
-    1.5,
-    pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
-  );
-  const totalExtrudedMm3 = singlePartPlasticCm3 * 1000 * quantity;
-  const extrusionSeconds =
-    (totalExtrudedMm3 / effectiveFlowMm3PerSec) *
-    supportTimeFactor *
-    controlTimeMultiplier;
-  const swapSecondsTotal = effectiveSwaps * pricing.amsSwapSeconds * batchPlates;
-  const heatupSecondsTotal = pricing.heatupMinutes * 60 * batchPlates;
-  const estimatedPrintHours = roundTwoDecimals(
-    Math.max(0.15, (extrusionSeconds + swapSecondsTotal + heatupSecondsTotal) / 3600)
-  );
+  let estimatedPrintHours: number;
+  if (useDirectMetrics) {
+    estimatedPrintHours = roundTwoDecimals(
+      Math.max(0.1, direct!.printHours * quantity * controlTimeMultiplier)
+    );
+  } else {
+    const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
+    const supportTimeFactor =
+      req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
+    const effectiveFlowMm3PerSec = Math.max(
+      1.5,
+      pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
+    );
+    const totalExtrudedMm3 = singlePartPlasticCm3 * 1000 * quantity;
+    const extrusionSeconds =
+      (totalExtrudedMm3 / effectiveFlowMm3PerSec) *
+      supportTimeFactor *
+      controlTimeMultiplier;
+    const swapSecondsTotal = effectiveSwaps * pricing.amsSwapSeconds * batchPlates;
+    const heatupSecondsTotal = pricing.heatupMinutes * 60 * batchPlates;
+    estimatedPrintHours = roundTwoDecimals(
+      Math.max(0.15, (extrusionSeconds + swapSecondsTotal + heatupSecondsTotal) / 3600)
+    );
+  }
 
   // Energy & machine depreciation
   const electricityCostRaw =
@@ -410,7 +430,8 @@ export function calculateServerQuote(
     breakdown: {
       materialCostTwd: roundMoney(materialCostRaw),
       purgeWasteCostTwd: roundMoney(purgeWasteCostRaw),
-      electricityCostTwd: roundMoney(electricityCostRaw),
+      electricityCostTwd:
+        electricityCostRaw > 0 ? Math.max(1, roundMoney(electricityCostRaw)) : 0,
       machineCostTwd: roundMoney(machineCostRaw),
       setupFeeTwd: roundMoney(setupFeeRaw),
       extraFeesTwd: roundMoney(extraFeesRaw),

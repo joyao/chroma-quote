@@ -27,6 +27,24 @@ export const TRANSLATIONS = {
     triangles: '三角面數',
     parsingModel: '正在解析 3D 模型幾何...',
 
+    // MakerWorld Link Mode
+    sourceTabFile: '上傳 3D 檔案',
+    sourceTabMakerWorld: 'MakerWorld 連結估價',
+    mwTitle: '貼上 MakerWorld 模型連結',
+    mwSubtitle: '手機免下載 3MF！貼上 MakerWorld 網址，自動連結模型並依頁面顯示之切片克數與列印時間即時報價。',
+    mwPlaceholder: 'https://makerworld.com/zh/models/123456-...',
+    mwParseBtn: '載入連結',
+    mwParsing: '解析中...',
+    mwOpenLink: '開啟 MakerWorld 原頁',
+    mwClearLink: '移除連結',
+    mwAutoFetched: '已從 MakerWorld 讀取公開模型資訊與列印配置！',
+    mwManualHint: '已連結 MakerWorld 模型！因 MakerWorld 網站防護無法自動抓取切片數據，請填入原頁顯示的耗材重量與列印時間（估價單會自動附上此連結）。',
+    mwSelectProfile: '選擇 MakerWorld 切片配置',
+    mwWeightLabel: 'MakerWorld 頁面耗材重 (g)',
+    mwHoursLabel: '列印時間（小時）',
+    mwMinsLabel: '列印時間（分鐘）',
+    mwSpecsNote: '若已下載 .3mf / .stl，也可直接切回「上傳 3D 檔案」檢視 3D 預覽，系統會保留此連結。',
+
     // Filament & AMS
     sectionColors: '線材與 AMS 多色設定',
     amsHint: '最多可選 4 色模擬 AMS 多色列印，系統會自動計入沖洗廢料與換料時間。',
@@ -155,6 +173,24 @@ export const TRANSLATIONS = {
     volume: 'Solid Volume',
     triangles: 'Triangles',
     parsingModel: 'Analyzing 3D mesh geometry...',
+
+    // MakerWorld Link Mode
+    sourceTabFile: 'Upload 3D File',
+    sourceTabMakerWorld: 'MakerWorld Link',
+    mwTitle: 'Paste a MakerWorld Model Link',
+    mwSubtitle: 'No 3MF download needed on mobile! Paste a MakerWorld URL to attach the model and quote directly from its sliced weight & print time.',
+    mwPlaceholder: 'https://makerworld.com/en/models/123456-...',
+    mwParseBtn: 'Load Link',
+    mwParsing: 'Inspecting...',
+    mwOpenLink: 'Open on MakerWorld',
+    mwClearLink: 'Remove Link',
+    mwAutoFetched: 'Loaded public MakerWorld model metadata & print profiles!',
+    mwManualHint: 'MakerWorld model linked! MakerWorld restricts automated scraping, so enter the filament weight and print time shown on the page (your quote summary will include this link).',
+    mwSelectProfile: 'Select MakerWorld Print Profile',
+    mwWeightLabel: 'MakerWorld Filament Weight (g)',
+    mwHoursLabel: 'Print Time (Hours)',
+    mwMinsLabel: 'Print Time (Mins)',
+    mwSpecsNote: 'You can also upload a downloaded .3mf / .stl in the 3D File tab while keeping this MakerWorld link attached.',
 
     // Filament & AMS
     sectionColors: 'Filaments & AMS Multicolor',

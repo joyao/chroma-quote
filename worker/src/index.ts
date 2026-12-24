@@ -4,6 +4,10 @@ import {
   deriveStockStatus,
 } from '../../shared/pricing';
 import {
+  extractMakerWorldMetadataFromHtml,
+  parseMakerWorldUrl,
+} from '../../shared/makerworld';
+import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
   DEFAULT_PRICING_CONFIG,
@@ -372,13 +376,89 @@ export default {
         );
       }
 
+      if (path === '/api/makerworld/inspect' && request.method === 'POST') {
+        const body = (await request.json()) as { url?: string };
+        const parsed = parseMakerWorldUrl(String(body?.url || ''));
+        if (!parsed) {
+          return jsonResponse(
+            {
+              error:
+                'Invalid MakerWorld link. Expected a makerworld.com/models/<id> URL.',
+            },
+            400,
+            request,
+            env
+          );
+        }
+
+        // Politely check public page metadata without bypassing any host protection
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 4500);
+          const upstream = await fetch(parsed.canonicalUrl, {
+            method: 'GET',
+            redirect: 'follow',
+            signal: controller.signal,
+            headers: {
+              Accept: 'text/html,application/xhtml+xml',
+              'User-Agent': 'ChromaQuote/1.0 (+https://github.com/joyao/chroma-quote)',
+            },
+          });
+          clearTimeout(timeoutId);
+
+          if (upstream.ok) {
+            const html = await upstream.text();
+            const metadata = extractMakerWorldMetadataFromHtml(html, parsed);
+            return jsonResponse(metadata, 200, request, env);
+          }
+
+          return jsonResponse(
+            {
+              valid: true,
+              canonicalUrl: parsed.canonicalUrl,
+              modelId: parsed.modelId,
+              profileId: parsed.profileId,
+              title: parsed.slugTitle,
+              fetchedMetadata: false,
+              blockedByHost: true,
+              profiles: [],
+            },
+            200,
+            request,
+            env
+          );
+        } catch {
+          return jsonResponse(
+            {
+              valid: true,
+              canonicalUrl: parsed.canonicalUrl,
+              modelId: parsed.modelId,
+              profileId: parsed.profileId,
+              title: parsed.slugTitle,
+              fetchedMetadata: false,
+              blockedByHost: true,
+              profiles: [],
+            },
+            200,
+            request,
+            env
+          );
+        }
+      }
+
       if (path === '/api/quote' && request.method === 'POST') {
         const body = (await request.json()) as QuoteRequest;
+        const hasDirectMetrics = Boolean(
+          body?.directMetrics &&
+            body.directMetrics.weightGrams > 0 &&
+            body.directMetrics.printHours > 0
+        );
         if (
           !body ||
-          typeof body.volumeCm3 !== 'number' ||
-          typeof body.surfaceAreaCm2 !== 'number' ||
-          !body.dimensionsMm
+          (!hasDirectMetrics &&
+            (typeof body.volumeCm3 !== 'number' ||
+              typeof body.surfaceAreaCm2 !== 'number' ||
+              !body.dimensionsMm))
         ) {
           return jsonResponse({ error: 'Invalid quote geometry payload' }, 400, request, env);
         }

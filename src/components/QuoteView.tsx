@@ -2,25 +2,31 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  Box,
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
+  Link2,
   Palette,
   Plus,
   Printer,
   SlidersHorizontal,
   Trash2,
   Receipt,
+  Upload,
+  X,
 } from 'lucide-react';
 import type {
   ColorAllocationInput,
+  MakerWorldInspectResponse,
   PublicCatalogResponse,
   PublicFilament,
   QuoteResponse,
   SupportLevel,
 } from '../../shared/types';
 import type { ParsedModel } from '../lib/meshParser';
-import { requestQuote } from '../lib/api';
+import { inspectMakerWorldLink, requestQuote } from '../lib/api';
 import type { Locale } from '../i18n/translations';
 import {
   formatDuration,
@@ -53,6 +59,16 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   onLoadSample,
 }) => {
   const t = TRANSLATIONS[locale];
+
+  const [sourceMode, setSourceMode] = useState<'file' | 'makerworld'>('file');
+  const [mwUrlInput, setMwUrlInput] = useState('');
+  const [mwInspecting, setMwInspecting] = useState(false);
+  const [mwError, setMwError] = useState<string | null>(null);
+  const [mwData, setMwData] = useState<MakerWorldInspectResponse | null>(null);
+  const [mwSelectedProfileId, setMwSelectedProfileId] = useState<string>('');
+  const [mwWeightGrams, setMwWeightGrams] = useState<number>(65);
+  const [mwHours, setMwHours] = useState<number>(2);
+  const [mwMins, setMwMins] = useState<number>(15);
 
   const [scalePercent, setScalePercent] = useState(100);
   const [quantity, setQuantity] = useState(1);
@@ -112,6 +128,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     return resolved;
   }, [colors, filamentById, catalog.filaments]);
 
+  const mwTotalPrintHours = Math.max(0.05, mwHours + mwMins / 60);
+  const usingMakerWorldSpecs = Boolean(
+    sourceMode === 'makerworld' && mwData && mwWeightGrams > 0 && mwTotalPrintHours > 0
+  );
+  const hasQuoteSource = Boolean(usingMakerWorldSpecs || model);
+
   // Auto-suggest reasonable AMS swap count when switching to multicolor or loading a new model
   useEffect(() => {
     if (model && colors.length > 1) {
@@ -125,9 +147,54 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }
   }, [model?.fileName, colors.length]);
 
+  const handleInspectMakerWorld = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mwUrlInput.trim()) return;
+    setMwInspecting(true);
+    setMwError(null);
+    try {
+      const data = await inspectMakerWorldLink(mwUrlInput.trim());
+      setMwData(data);
+      if (data.profiles.length > 0) {
+        const matched =
+          data.profiles.find((p) => p.profileId === data.profileId) ||
+          data.profiles[0];
+        setMwSelectedProfileId(matched.profileId);
+        if (matched.weightGrams > 0) setMwWeightGrams(matched.weightGrams);
+        if (matched.printSeconds > 0) {
+          const totalMins = Math.max(1, Math.round(matched.printSeconds / 60));
+          setMwHours(Math.floor(totalMins / 60));
+          setMwMins(totalMins % 60);
+        }
+      } else {
+        setMwSelectedProfileId('');
+      }
+    } catch (err) {
+      setMwError(
+        err instanceof Error
+          ? err.message
+          : 'Please paste a valid MakerWorld model URL.'
+      );
+    } finally {
+      setMwInspecting(false);
+    }
+  };
+
+  const handleSelectMwProfile = (profileId: string) => {
+    setMwSelectedProfileId(profileId);
+    const prof = mwData?.profiles.find((p) => p.profileId === profileId);
+    if (!prof) return;
+    if (prof.weightGrams > 0) setMwWeightGrams(prof.weightGrams);
+    if (prof.printSeconds > 0) {
+      const totalMins = Math.max(1, Math.round(prof.printSeconds / 60));
+      setMwHours(Math.floor(totalMins / 60));
+      setMwMins(totalMins % 60);
+    }
+  };
+
   // Debounced server-side quote calculation
   useEffect(() => {
-    if (!model) {
+    if (!hasQuoteSource) {
       setQuote(null);
       setQuoteError(null);
       return;
@@ -138,11 +205,16 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       setQuoting(true);
       setQuoteError(null);
       try {
+        const activeMwProfile = mwData?.profiles.find(
+          (p) => p.profileId === mwSelectedProfileId
+        );
         const res = await requestQuote({
-          fileName: model.fileName,
-          volumeCm3: model.volumeCm3,
-          surfaceAreaCm2: model.surfaceAreaCm2,
-          dimensionsMm: model.dimensionsMm,
+          fileName: usingMakerWorldSpecs
+            ? mwData?.title || 'MakerWorld Model'
+            : model!.fileName,
+          volumeCm3: model?.volumeCm3 ?? 0,
+          surfaceAreaCm2: model?.surfaceAreaCm2 ?? 0,
+          dimensionsMm: model?.dimensionsMm ?? { x: 0, y: 0, z: 0 },
           scalePercent,
           quantity,
           layerHeightMm,
@@ -156,6 +228,17 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           colorChanges: resolvedSelectedFilaments.length > 1 ? colorChanges : 0,
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
+          ...(usingMakerWorldSpecs
+            ? {
+                directMetrics: {
+                  weightGrams: mwWeightGrams,
+                  printHours: mwTotalPrintHours,
+                  sourceUrl: mwData?.canonicalUrl,
+                  modelTitle: mwData?.title,
+                  profileName: activeMwProfile?.title,
+                },
+              }
+            : {}),
         });
         if (!cancelled) setQuote(res);
       } catch (err) {
@@ -172,7 +255,13 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       window.clearTimeout(timer);
     };
   }, [
+    hasQuoteSource,
+    usingMakerWorldSpecs,
     model,
+    mwData,
+    mwSelectedProfileId,
+    mwWeightGrams,
+    mwTotalPrintHours,
     scalePercent,
     quantity,
     layerHeightMm,
@@ -238,7 +327,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     colors.reduce((acc, c) => acc + Math.max(1, c.sharePercent), 0) || 100;
 
   const handleCopySummary = async () => {
-    if (!model || !quote) return;
+    if (!hasQuoteSource || !quote) return;
     const colorLines = quote.perColorUsage
       .map((u) => {
         const label = locale === 'zh-TW' ? `${u.brand} ${u.nameZh}` : `${u.brand} ${u.name}`;
@@ -262,11 +351,16 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       locale === 'zh-TW'
         ? [
             `【ChromaQuote 3D 列印估價單】`,
-            `模型檔案：${model.fileName}`,
-            `尺寸：${quote.scaledDimensionsMm.x} × ${quote.scaledDimensionsMm.y} × ${quote.scaledDimensionsMm.z} mm（縮放 ${scalePercent}%）`,
-            `數量：${quantity} 件｜層高 ${layerHeightMm}mm｜填充 ${infillPercent}%｜外牆 ${wallLoops} 層｜支撐：${
-              supports === 'none' ? '無' : supports === 'light' ? '輕度' : '高度'
-            }`,
+            mwData ? `MakerWorld 連結：${mwData.canonicalUrl}` : null,
+            `模型名稱：${usingMakerWorldSpecs ? mwData?.title : model?.fileName}`,
+            !usingMakerWorldSpecs && model
+              ? `尺寸：${quote.scaledDimensionsMm.x} × ${quote.scaledDimensionsMm.y} × ${quote.scaledDimensionsMm.z} mm（縮放 ${scalePercent}%）`
+              : null,
+            usingMakerWorldSpecs
+              ? `數量：${quantity} 件｜依 MakerWorld 切片數據（${mwWeightGrams}g / ${mwHours}h${mwMins}m）`
+              : `數量：${quantity} 件｜層高 ${layerHeightMm}mm｜填充 ${infillPercent}%｜外牆 ${wallLoops} 層｜支撐：${
+                  supports === 'none' ? '無' : supports === 'light' ? '輕度' : '高度'
+                }`,
             `使用線材（預估總重 ${quote.estimatedWeightGrams}g）：`,
             colorLines,
             `預估工時：${formatDuration(quote.estimatedPrintHours, locale)}`,
@@ -281,9 +375,14 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             .join('\n')
         : [
             `[ChromaQuote 3D Print Estimate]`,
-            `Model: ${model.fileName}`,
-            `Size: ${quote.scaledDimensionsMm.x} × ${quote.scaledDimensionsMm.y} × ${quote.scaledDimensionsMm.z} mm (${scalePercent}% scale)`,
-            `Qty: ${quantity} | Layer: ${layerHeightMm}mm | Infill: ${infillPercent}% | Walls: ${wallLoops} | Supports: ${supports}`,
+            mwData ? `MakerWorld Link: ${mwData.canonicalUrl}` : null,
+            `Model: ${usingMakerWorldSpecs ? mwData?.title : model?.fileName}`,
+            !usingMakerWorldSpecs && model
+              ? `Size: ${quote.scaledDimensionsMm.x} × ${quote.scaledDimensionsMm.y} × ${quote.scaledDimensionsMm.z} mm (${scalePercent}% scale)`
+              : null,
+            usingMakerWorldSpecs
+              ? `Qty: ${quantity} | MakerWorld Slicer Specs (${mwWeightGrams}g / ${mwHours}h ${mwMins}m)`
+              : `Qty: ${quantity} | Layer: ${layerHeightMm}mm | Infill: ${infillPercent}% | Walls: ${wallLoops} | Supports: ${supports}`,
             `Filaments (${quote.estimatedWeightGrams}g total):`,
             colorLines,
             `Est. Time: ${formatDuration(quote.estimatedPrintHours, locale)}`,
@@ -302,7 +401,6 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2400);
     } catch {
-      // Fallback textarea copy
       const ta = document.createElement('textarea');
       ta.value = summary;
       document.body.appendChild(ta);
@@ -316,23 +414,235 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
   return (
     <div className="quote-layout">
-      {/* Left Sticky 3D Preview Stage */}
+      {/* Left Sticky Stage: Source Mode Switcher (3D File OR MakerWorld Link) */}
       <div className="viewport-column">
-        <Viewport3D
-          model={model}
-          selectedFilaments={resolvedSelectedFilaments}
-          scalePercent={scalePercent}
-          printer={catalog.printer}
-          fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
-          scaledDimensionsMm={quote?.scaledDimensionsMm || null}
-          parsing={parsing}
-          error={parseError}
-          locale={locale}
-          onFileSelected={onFileSelected}
-          onLoadSample={onLoadSample}
-        />
+        <div className="source-mode-bar no-print" role="tablist">
+          <button
+            type="button"
+            id="btn-source-file"
+            role="tab"
+            aria-selected={sourceMode === 'file'}
+            className={`source-mode-btn ${sourceMode === 'file' ? 'active' : ''}`}
+            onClick={() => setSourceMode('file')}
+          >
+            <Upload size={14} />
+            <span>{t.sourceTabFile}</span>
+          </button>
+          <button
+            type="button"
+            id="btn-source-makerworld"
+            role="tab"
+            aria-selected={sourceMode === 'makerworld'}
+            className={`source-mode-btn ${sourceMode === 'makerworld' ? 'active' : ''}`}
+            onClick={() => setSourceMode('makerworld')}
+          >
+            <Link2 size={14} />
+            <span>{t.sourceTabMakerWorld}</span>
+          </button>
+        </div>
 
-        {/* Quick Filament Swatch Strip right under the 3D viewport */}
+        {sourceMode === 'makerworld' ? (
+          <div className="surface-card card-section" id="makerworld-panel">
+            <div className="section-heading">
+              <span className="section-heading-left">
+                <Link2 size={16} />
+                <span>{t.mwTitle}</span>
+              </span>
+              <span className="badge badge-neutral mono">MakerWorld</span>
+            </div>
+            <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+              {t.mwSubtitle}
+            </p>
+
+            <form className="mw-input-row" onSubmit={handleInspectMakerWorld}>
+              <input
+                id="input-makerworld-url"
+                type="url"
+                className="input"
+                placeholder={t.mwPlaceholder}
+                value={mwUrlInput}
+                onChange={(e) => setMwUrlInput(e.target.value)}
+                required
+              />
+              <button
+                type="submit"
+                id="btn-inspect-makerworld"
+                className="btn btn-primary"
+                disabled={mwInspecting}
+              >
+                <span>{mwInspecting ? t.mwParsing : t.mwParseBtn}</span>
+              </button>
+            </form>
+
+            {mwError && (
+              <div className="stock-banner insufficient" style={{ marginTop: 10 }}>
+                <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                <span>{mwError}</span>
+              </div>
+            )}
+
+            {mwData && (
+              <>
+                <div className="mw-linked-card" id="makerworld-linked-card">
+                  {mwData.coverImage ? (
+                    <img
+                      src={mwData.coverImage}
+                      alt={mwData.title}
+                      className="mw-thumb"
+                    />
+                  ) : (
+                    <div className="mw-thumb-placeholder" aria-hidden="true">
+                      <Box size={24} />
+                    </div>
+                  )}
+
+                  <div className="mw-info">
+                    <div className="mw-model-title">{mwData.title}</div>
+                    <div className="mw-meta-links">
+                      <span className="badge badge-neutral mono">
+                        ID #{mwData.modelId}
+                      </span>
+                      {mwData.profileId && (
+                        <span className="badge badge-neutral mono">
+                          Profile #{mwData.profileId}
+                        </span>
+                      )}
+                      <a
+                        href={mwData.canonicalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mw-ext-link"
+                      >
+                        <span>{t.mwOpenLink}</span>
+                        <ExternalLink size={12} />
+                      </a>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title={t.mwClearLink}
+                    aria-label={t.mwClearLink}
+                    onClick={() => {
+                      setMwData(null);
+                      setMwUrlInput('');
+                      setMwError(null);
+                    }}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                <div
+                  className={`stock-banner ${mwData.fetchedMetadata ? 'ok' : 'low'}`}
+                  style={{ marginTop: 10 }}
+                >
+                  {mwData.fetchedMetadata ? (
+                    <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  ) : (
+                    <Link2 size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  )}
+                  <span>
+                    {mwData.fetchedMetadata ? t.mwAutoFetched : t.mwManualHint}
+                  </span>
+                </div>
+
+                {mwData.profiles.length > 0 && (
+                  <div className="field" style={{ marginTop: 12 }}>
+                    <label className="field-label" htmlFor="select-mw-profile">
+                      {t.mwSelectProfile}
+                    </label>
+                    <select
+                      id="select-mw-profile"
+                      className="select"
+                      value={mwSelectedProfileId}
+                      onChange={(e) => handleSelectMwProfile(e.target.value)}
+                    >
+                      {mwData.profiles.map((p) => (
+                        <option key={p.profileId} value={p.profileId}>
+                          {p.title} ({p.weightGrams}g · {formatDuration(p.printSeconds / 3600, locale)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="mw-specs-grid">
+                  <div className="field">
+                    <label className="field-label" htmlFor="input-mw-weight">
+                      {t.mwWeightLabel}
+                    </label>
+                    <input
+                      id="input-mw-weight"
+                      type="number"
+                      min={1}
+                      max={10000}
+                      step="1"
+                      className="input mono"
+                      value={mwWeightGrams}
+                      onChange={(e) =>
+                        setMwWeightGrams(Math.max(1, Number(e.target.value) || 0))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor="input-mw-hours">
+                      {t.mwHoursLabel}
+                    </label>
+                    <input
+                      id="input-mw-hours"
+                      type="number"
+                      min={0}
+                      max={200}
+                      className="input mono"
+                      value={mwHours}
+                      onChange={(e) =>
+                        setMwHours(Math.max(0, Number(e.target.value) || 0))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor="input-mw-mins">
+                      {t.mwMinsLabel}
+                    </label>
+                    <input
+                      id="input-mw-mins"
+                      type="number"
+                      min={0}
+                      max={59}
+                      className="input mono"
+                      value={mwMins}
+                      onChange={(e) =>
+                        setMwMins(Math.max(0, Math.min(59, Number(e.target.value) || 0)))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <p style={{ margin: '10px 0 0', fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  {t.mwSpecsNote}
+                </p>
+              </>
+            )}
+          </div>
+        ) : (
+          <Viewport3D
+            model={model}
+            selectedFilaments={resolvedSelectedFilaments}
+            scalePercent={scalePercent}
+            printer={catalog.printer}
+            fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
+            scaledDimensionsMm={quote?.scaledDimensionsMm || null}
+            parsing={parsing}
+            error={parseError}
+            locale={locale}
+            onFileSelected={onFileSelected}
+            onLoadSample={onLoadSample}
+          />
+        )}
+
+        {/* Quick Filament Swatch Strip right under the 3D viewport / MakerWorld panel */}
         <div className="surface-card card-section no-print">
           <div className="section-heading" style={{ marginBottom: 6 }}>
             <span className="section-heading-left">
@@ -773,7 +1083,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             )}
           </div>
 
-          {!model ? (
+          {!hasQuoteSource ? (
             <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 13 }}>
               {t.uploadPromptQuote}
             </p>
@@ -963,8 +1273,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         </div>
       </div>
 
-      {/* Mobile Sticky Live Estimate Bar (visible on <= 768px when model is loaded) */}
-      {model && quote && (
+      {/* Mobile Sticky Live Estimate Bar (visible on <= 768px when model or MakerWorld link is loaded) */}
+      {hasQuoteSource && quote && (
         <div className="mobile-quote-dock no-print" id="mobile-quote-dock">
           <div className="mobile-quote-dock-info">
             <span className="mobile-quote-dock-price mono">

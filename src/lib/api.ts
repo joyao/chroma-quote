@@ -3,6 +3,7 @@ import {
   calculateServerQuote,
   deriveStockStatus,
 } from '../../shared/pricing';
+import { parseMakerWorldUrl } from '../../shared/makerworld';
 import {
   DEFAULT_EXTRA_FEES,
   DEFAULT_FILAMENTS,
@@ -14,6 +15,7 @@ import type {
   AdminExtraFee,
   AdminFilament,
   AdminProviderControl,
+  MakerWorldInspectResponse,
   PricingConfig,
   PublicCatalogResponse,
   QuoteRequest,
@@ -330,3 +332,39 @@ export async function deleteAdminProviderControl(
   saveDemoState(demo);
   return demo;
 }
+
+export async function inspectMakerWorldLink(
+  url: string
+): Promise<MakerWorldInspectResponse> {
+  if (activeMode === 'live') {
+    try {
+      return await fetchJson<MakerWorldInspectResponse>('/api/makerworld/inspect', {
+        method: 'POST',
+        body: JSON.stringify({ url }),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'NON_JSON_RESPONSE') {
+        throw err;
+      }
+      activeMode = 'demo';
+    }
+  }
+
+  const parsed = parseMakerWorldUrl(url);
+  if (!parsed) {
+    throw new Error(
+      'Invalid MakerWorld link. Expected a makerworld.com/models/<id> URL.'
+    );
+  }
+  return {
+    valid: true,
+    canonicalUrl: parsed.canonicalUrl,
+    modelId: parsed.modelId,
+    profileId: parsed.profileId,
+    title: parsed.slugTitle,
+    fetchedMetadata: false,
+    blockedByHost: true,
+    profiles: [],
+  };
+}
+
