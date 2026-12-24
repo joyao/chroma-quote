@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Grid3X3,
+  Plus,
   RotateCcw,
   Upload,
   Sparkles,
@@ -31,7 +32,8 @@ interface Viewport3DProps {
   parsing: boolean;
   error: string | null;
   locale: Locale;
-  onFileSelected: (file: File) => void;
+  onFilesSelected: (files: File[]) => void;
+  onAppendFiles?: (files: File[]) => void;
   onLoadSample: (kind: 'planter' | 'bracket') => void;
 }
 
@@ -202,12 +204,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   parsing,
   error,
   locale,
-  onFileSelected,
+  onFilesSelected,
+  onAppendFiles,
   onLoadSample,
 }) => {
   const t = TRANSLATIONS[locale];
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const appendInputRef = useRef<HTMLInputElement | null>(null);
 
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -458,14 +462,22 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragActive(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) onFileSelected(file);
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length > 0) onFilesSelected(files);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      onFileSelected(file);
+    const files = Array.from(e.target.files || []);
+    if (files.length > 0) {
+      onFilesSelected(files);
+      e.target.value = '';
+    }
+  };
+
+  const handleAppendChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length > 0 && onAppendFiles) {
+      onAppendFiles(files);
       e.target.value = '';
     }
   };
@@ -478,8 +490,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         ref={fileInputRef}
         id="model-file-input"
         type="file"
+        multiple
         style={{ display: 'none' }}
         onChange={handleFileChange}
+      />
+      <input
+        ref={appendInputRef}
+        id="model-append-input"
+        type="file"
+        multiple
+        style={{ display: 'none' }}
+        onChange={handleAppendChange}
       />
 
       <div
@@ -517,6 +538,21 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           <div className="viewport-toolbar">
             {model && (
               <>
+                {onAppendFiles && (
+                  <button
+                    type="button"
+                    id="btn-viewport-add-object"
+                    className="icon-btn"
+                    title={locale === 'zh-TW' ? '新增物件到同盤' : 'Add Object to Plate'}
+                    aria-label={locale === 'zh-TW' ? '新增物件到同盤' : 'Add Object to Plate'}
+                    onClick={() => appendInputRef.current?.click()}
+                  >
+                    <Plus size={14} />
+                    <span className="btn-label-desktop">
+                      {locale === 'zh-TW' ? '新增物件' : 'Add Object'}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   id="btn-replace-model"

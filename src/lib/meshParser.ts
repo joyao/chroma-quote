@@ -279,6 +279,96 @@ function finalizeGeometry(
   };
 }
 
+/**
+ * Fast O(N) Union-Find connected-shell splitter for multi-body STL / OBJ / 3MF meshes.
+ * Detects disconnected islands (e.g., box + lid exported in one .stl) and returns them as separate components.
+ */
+function splitConnectedShells(
+  positions: Float32Array,
+  prefix = 'Object'
+): RawComponentMesh[] {
+  const triCount = Math.floor(positions.length / 9);
+  if (triCount < 2 || triCount > 250000) return [];
+
+  const parent = new Int32Array(triCount);
+  for (let i = 0; i < triCount; i++) parent[i] = i;
+
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  // Spatial vertex key quantized to 0.02 mm to bridge minor float precision noise
+  const vertToTri = new Map<string, number>();
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 9;
+    for (let v = 0; v < 3; v++) {
+      const idx = base + v * 3;
+      const qx = Math.round(positions[idx] * 50);
+      const qy = Math.round(positions[idx + 1] * 50);
+      const qz = Math.round(positions[idx + 2] * 50);
+      const key = `${qx},${qy},${qz}`;
+      const prevTri = vertToTri.get(key);
+      if (prevTri === undefined) {
+        vertToTri.set(key, t);
+      } else {
+        union(prevTri, t);
+      }
+    }
+  }
+
+  const buckets = new Map<number, number[]>();
+  for (let t = 0; t < triCount; t++) {
+    const root = find(t);
+    let arr = buckets.get(root);
+    if (!arr) {
+      arr = [];
+      buckets.set(root, arr);
+    }
+    arr.push(t);
+  }
+
+  if (buckets.size <= 1) return [];
+
+  // Sort shells largest-first and fold tiny noise fragments into largest shell
+  const sorted = Array.from(buckets.values()).sort((a, b) => b.length - a.length);
+  const minSignificantTris = Math.max(4, Math.floor(triCount * 0.002));
+  const major: number[][] = [];
+  for (const tris of sorted) {
+    if (major.length === 0 || (tris.length >= minSignificantTris && major.length < 20)) {
+      major.push([...tris]);
+    } else {
+      major[0].push(...tris);
+    }
+  }
+
+  if (major.length <= 1) return [];
+
+  return major.map((tris, idx) => {
+    const coords: number[] = new Array(tris.length * 9);
+    for (let i = 0; i < tris.length; i++) {
+      const src = tris[i] * 9;
+      const dst = i * 9;
+      for (let k = 0; k < 9; k++) {
+        coords[dst + k] = positions[src + k];
+      }
+    }
+    return {
+      id: `shell-${idx + 1}`,
+      name: `${prefix} ${idx + 1}`,
+      positions: coords,
+    };
+  });
+}
+
 function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
   const view = new DataView(buffer);
   const byteLength = buffer.byteLength;
@@ -310,23 +400,61 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
       // Skip 2-byte attribute count
       offset += 2;
     }
-    return finalizeGeometry(positions, fileName, 'STL');
+    const shells = splitConnectedShells(positions, 'Object');
+    return finalizeGeometry(positions, fileName, 'STL', shells);
   }
 
-  // ASCII STL fallback
+  // ASCII STL fallback (also supports multi-solid ASCII STL blocks)
   const text = new TextDecoder('utf-8').decode(buffer);
   const vertexRegex =
     /vertex\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g;
+
+  const solidBlockRegex = /solid([^\r\n]*)([\s\S]*?)endsolid/gi;
+  const solidBlocks: RawComponentMesh[] = [];
   const coords: number[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = vertexRegex.exec(text)) !== null) {
-    coords.push(
-      parseFloat(match[1]),
-      parseFloat(match[2]),
-      parseFloat(match[3])
-    );
+  let blockMatch: RegExpExecArray | null;
+  let blockIdx = 0;
+  while ((blockMatch = solidBlockRegex.exec(text)) !== null) {
+    const rawLabel = (blockMatch[1] || '').trim();
+    const body = blockMatch[2] || '';
+    const blockCoords: number[] = [];
+    vertexRegex.lastIndex = 0;
+    let vMatch: RegExpExecArray | null;
+    while ((vMatch = vertexRegex.exec(body)) !== null) {
+      const x = parseFloat(vMatch[1]);
+      const y = parseFloat(vMatch[2]);
+      const z = parseFloat(vMatch[3]);
+      coords.push(x, y, z);
+      blockCoords.push(x, y, z);
+    }
+    if (blockCoords.length >= 9) {
+      blockIdx++;
+      solidBlocks.push({
+        id: `stl-solid-${blockIdx}`,
+        name: rawLabel || `Object ${blockIdx}`,
+        positions: blockCoords,
+      });
+    }
   }
-  return finalizeGeometry(new Float32Array(coords), fileName, 'STL');
+
+  if (coords.length === 0) {
+    vertexRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = vertexRegex.exec(text)) !== null) {
+      coords.push(
+        parseFloat(match[1]),
+        parseFloat(match[2]),
+        parseFloat(match[3])
+      );
+    }
+  }
+
+  const posArr = new Float32Array(coords);
+  const rawComponents =
+    solidBlocks.length > 1
+      ? solidBlocks
+      : splitConnectedShells(posArr, 'Object');
+  return finalizeGeometry(posArr, fileName, 'STL', rawComponents);
 }
 
 function parseObjText(text: string, fileName: string): ParsedModel {
@@ -397,7 +525,8 @@ function parseObjText(text: string, fileName: string): ParsedModel {
     }
   }
 
-  const rawComponents: RawComponentMesh[] = Array.from(groups.entries())
+  const posArr = new Float32Array(positions);
+  let rawComponents: RawComponentMesh[] = Array.from(groups.entries())
     .filter(([, coords]) => coords.length >= 9)
     .map(([name, coords], idx) => ({
       id: `obj-${idx + 1}`,
@@ -405,12 +534,11 @@ function parseObjText(text: string, fileName: string): ParsedModel {
       positions: coords,
     }));
 
-  return finalizeGeometry(
-    new Float32Array(positions),
-    fileName,
-    'OBJ',
-    rawComponents
-  );
+  if (rawComponents.length <= 1) {
+    rawComponents = splitConnectedShells(posArr, 'Object');
+  }
+
+  return finalizeGeometry(posArr, fileName, 'OBJ', rawComponents);
 }
 
 function parse3mfTransform(attr: string | null): THREE.Matrix4 {
@@ -446,6 +574,73 @@ function parse3mfTransform(attr: string | null): THREE.Matrix4 {
   return mat;
 }
 
+function normalize3mfZipPath(raw: string): string {
+  return raw.trim().replace(/^\/+/, '').toLowerCase();
+}
+
+function get3mfPathAttr(el: Element): string | null {
+  const direct = el.getAttribute('p:path') || el.getAttribute('path');
+  if (direct) return direct;
+  for (let i = 0; i < el.attributes.length; i++) {
+    const attr = el.attributes[i];
+    if (attr.localName === 'path' || attr.name.endsWith(':path')) {
+      return attr.value;
+    }
+  }
+  return null;
+}
+
+async function extractBambuModelPartNames(
+  zip: JSZip,
+  domParser: DOMParser
+): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  const settingsPath = Object.keys(zip.files).find((f) =>
+    f.toLowerCase().endsWith('metadata/model_settings.config')
+  );
+  if (!settingsPath) return names;
+  try {
+    const xmlText = await zip.files[settingsPath].async('text');
+    const doc = domParser.parseFromString(xmlText, 'application/xml');
+    const objEls = doc.getElementsByTagName('object');
+    for (let i = 0; i < objEls.length; i++) {
+      const objEl = objEls[i];
+      const objId = objEl.getAttribute('id');
+      if (objId) {
+        for (let c = 0; c < objEl.children.length; c++) {
+          const child = objEl.children[c];
+          if (
+            child.tagName.toLowerCase() === 'metadata' &&
+            child.getAttribute('key') === 'name'
+          ) {
+            const val = child.getAttribute('value')?.trim();
+            if (val) names.set(`obj:${objId}`, val);
+          }
+        }
+      }
+      const partEls = objEl.getElementsByTagName('part');
+      for (let p = 0; p < partEls.length; p++) {
+        const partEl = partEls[p];
+        const partId = partEl.getAttribute('id');
+        if (!partId) continue;
+        const metaEls = partEl.getElementsByTagName('metadata');
+        for (let m = 0; m < metaEls.length; m++) {
+          if (metaEls[m].getAttribute('key') === 'name') {
+            const val = metaEls[m].getAttribute('value')?.trim();
+            if (val) {
+              names.set(`part:${partId}`, val);
+              if (objId) names.set(`obj:${objId}:part:${partId}`, val);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore malformed config
+  }
+  return names;
+}
+
 async function parse3mfBuffer(
   buffer: ArrayBuffer,
   fileName: string
@@ -459,6 +654,7 @@ async function parse3mfBuffer(
   }
 
   const domParser = new DOMParser();
+  const bambuPartNames = await extractBambuModelPartNames(zip, domParser);
   const unitScaleMap: Record<string, number> = {
     micron: 0.001,
     millimeter: 1,
@@ -470,9 +666,14 @@ async function parse3mfBuffer(
 
   interface MeshObj {
     name?: string;
+    unitScale: number;
     vertices: number[];
     triangles: number[];
-    components: Array<{ objectId: string; transform: THREE.Matrix4 }>;
+    components: Array<{
+      objectId: string;
+      path?: string;
+      transform: THREE.Matrix4;
+    }>;
   }
 
   const objectsByFile = new Map<string, Map<string, MeshObj>>();
@@ -484,6 +685,7 @@ async function parse3mfBuffer(
   }> = [];
 
   for (const modelPath of modelFiles) {
+    const normFileKey = normalize3mfZipPath(modelPath);
     const xmlText = await zip.files[modelPath].async('text');
     const doc = domParser.parseFromString(xmlText, 'application/xml');
     const modelEl = doc.getElementsByTagName('model')[0];
@@ -499,11 +701,17 @@ async function parse3mfBuffer(
       const objName =
         objEl.getAttribute('name')?.trim() ||
         objEl.getAttribute('partnumber')?.trim() ||
+        bambuPartNames.get(`obj:${id}`) ||
+        bambuPartNames.get(`part:${id}`) ||
         undefined;
 
       const verts: number[] = [];
       const tris: number[] = [];
-      const components: Array<{ objectId: string; transform: THREE.Matrix4 }> = [];
+      const components: Array<{
+        objectId: string;
+        path?: string;
+        transform: THREE.Matrix4;
+      }> = [];
 
       const meshEl = objEl.getElementsByTagName('mesh')[0];
       if (meshEl) {
@@ -532,16 +740,24 @@ async function parse3mfBuffer(
         const comp = compEls[c];
         const compId = comp.getAttribute('objectid');
         if (compId) {
+          const compPath = get3mfPathAttr(comp);
           components.push({
             objectId: compId,
+            path: compPath ? normalize3mfZipPath(compPath) : undefined,
             transform: parse3mfTransform(comp.getAttribute('transform')),
           });
         }
       }
 
-      objMap.set(id, { name: objName, vertices: verts, triangles: tris, components });
+      objMap.set(id, {
+        name: objName,
+        unitScale,
+        vertices: verts,
+        triangles: tris,
+        components,
+      });
     }
-    objectsByFile.set(modelPath, objMap);
+    objectsByFile.set(normFileKey, objMap);
 
     const buildEl = doc.getElementsByTagName('build')[0];
     if (buildEl) {
@@ -550,8 +766,9 @@ async function parse3mfBuffer(
         const item = items[i];
         const objId = item.getAttribute('objectid');
         if (objId) {
+          const itemPath = get3mfPathAttr(item);
           buildItems.push({
-            file: modelPath,
+            file: itemPath ? normalize3mfZipPath(itemPath) : normFileKey,
             objectId: objId,
             transform: parse3mfTransform(item.getAttribute('transform')),
             unitScale,
@@ -569,24 +786,39 @@ async function parse3mfBuffer(
     fileKey: string,
     objId: string,
     parentMat: THREE.Matrix4,
-    unitScale: number,
+    fallbackUnitScale: number,
+    parentObjId?: string,
     parentLabel?: string,
     depth = 0
   ) => {
     if (depth > 8) return;
+    let resolvedFileKey = fileKey;
     let obj = objectsByFile.get(fileKey)?.get(objId);
     if (!obj) {
-      // Bambu/Prusa 3MF files can reference sub-model objects across files
-      for (const map of objectsByFile.values()) {
+      // Fallback search across sub-model files when path omitted
+      for (const [fKey, map] of objectsByFile.entries()) {
         if (map.has(objId)) {
           obj = map.get(objId);
+          resolvedFileKey = fKey;
           break;
         }
       }
     }
     if (!obj) return;
 
-    const resolvedName = obj.name || parentLabel;
+    const unitScale = obj.unitScale || fallbackUnitScale;
+    const partSpecificName = parentObjId
+      ? bambuPartNames.get(`obj:${parentObjId}:part:${objId}`)
+      : undefined;
+    const fileBaseName = resolvedFileKey
+      .split('/')
+      .pop()
+      ?.replace(/\.model$/i, '');
+    const resolvedName =
+      partSpecificName ||
+      obj.name ||
+      parentLabel ||
+      (fileBaseName && fileBaseName !== '3dmodel' ? fileBaseName : undefined);
 
     if (obj.triangles.length > 0 && obj.vertices.length > 0) {
       const partPositions: number[] = [];
@@ -610,7 +842,7 @@ async function parse3mfBuffer(
         const idx = rawComponents.length + 1;
         rawComponents.push({
           id: `3mf-${idx}`,
-          name: resolvedName || `Component ${idx}`,
+          name: resolvedName || `Object ${idx}`,
           positions: partPositions,
         });
       }
@@ -618,11 +850,13 @@ async function parse3mfBuffer(
 
     for (const comp of obj.components) {
       const nextMat = parentMat.clone().multiply(comp.transform);
+      const nextFileKey = comp.path || resolvedFileKey;
       emitObject(
-        fileKey,
+        nextFileKey,
         comp.objectId,
         nextMat,
         unitScale,
+        objId,
         resolvedName,
         depth + 1
       );
@@ -635,13 +869,13 @@ async function parse3mfBuffer(
     }
   }
 
-  // Fallback if build items referenced external p:path meshes not matched by ID
+  // Fallback if build items referenced external meshes not matched by ID
   if (allPositions.length === 0) {
     const identity = new THREE.Matrix4();
     for (const [fileKey, objMap] of objectsByFile.entries()) {
       for (const [objId, obj] of objMap.entries()) {
         if (obj.triangles.length > 0) {
-          emitObject(fileKey, objId, identity, 1);
+          emitObject(fileKey, objId, identity, obj.unitScale || 1);
         }
       }
     }
@@ -780,11 +1014,17 @@ async function extractBambu3mfMetadata(
   return undefined;
 }
 
+  const posArr = new Float32Array(allPositions);
+  const finalRawComponents =
+    rawComponents.length > 1
+      ? rawComponents
+      : splitConnectedShells(posArr, 'Object');
+
   const parsedModel = finalizeGeometry(
-    new Float32Array(allPositions),
+    posArr,
     fileName,
     '3MF',
-    rawComponents
+    finalRawComponents
   );
   const slicerMetadata = await extractBambu3mfMetadata(zip, domParser);
   if (slicerMetadata) {
@@ -793,9 +1033,30 @@ async function extractBambu3mfMetadata(
   return parsedModel;
 }
 
+function shiftGeometryXZ(
+  src: THREE.BufferGeometry,
+  dx: number,
+  dz: number
+): THREE.BufferGeometry {
+  const posAttr = src.getAttribute('position');
+  const out = new Float32Array(posAttr.count * 3);
+  for (let i = 0; i < posAttr.count; i++) {
+    out[i * 3] = posAttr.getX(i) + dx;
+    out[i * 3 + 1] = posAttr.getY(i);
+    out[i * 3 + 2] = posAttr.getZ(i) + dz;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(out, 3));
+  g.computeVertexNormals();
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+  return g;
+}
+
 function combineModelsOnPlate(
   models: ParsedModel[],
-  archiveName: string
+  archiveName: string,
+  format: ParsedModel['format'] = 'ZIP'
 ): ParsedModel {
   const gapMm = 6;
   const maxRowWidthMm = 230;
@@ -853,6 +1114,7 @@ function combineModelsOnPlate(
   const mergedPositions = new Float32Array(totalFloats);
   const components: ModelComponent[] = [];
   let writeIdx = 0;
+  let compCounter = 0;
 
   for (let pIdx = 0; pIdx < placed.length; pIdx++) {
     const p = placed[pIdx];
@@ -860,32 +1122,32 @@ function combineModelsOnPlate(
     const dx = p.offsetX - shiftX;
     const dz = p.offsetZ - shiftZ;
 
-    const partPositions = new Float32Array(posAttr.count * 3);
     for (let i = 0; i < posAttr.count; i++) {
-      const sx = posAttr.getX(i) + dx;
-      const sy = posAttr.getY(i);
-      const sz = posAttr.getZ(i) + dz;
-      mergedPositions[writeIdx++] = sx;
-      mergedPositions[writeIdx++] = sy;
-      mergedPositions[writeIdx++] = sz;
-      partPositions[i * 3] = sx;
-      partPositions[i * 3 + 1] = sy;
-      partPositions[i * 3 + 2] = sz;
+      mergedPositions[writeIdx++] = posAttr.getX(i) + dx;
+      mergedPositions[writeIdx++] = posAttr.getY(i);
+      mergedPositions[writeIdx++] = posAttr.getZ(i) + dz;
     }
 
-    const partGeom = new THREE.BufferGeometry();
-    partGeom.setAttribute('position', new THREE.BufferAttribute(partPositions, 3));
-    partGeom.computeVertexNormals();
-    partGeom.computeBoundingBox();
-    partGeom.computeBoundingSphere();
-
     const cleanName = p.model.fileName.replace(/\.(stl|3mf|obj)$/i, '');
-    components.push({
-      id: `zip-part-${pIdx + 1}`,
-      name: cleanName || `Part ${pIdx + 1}`,
-      geometry: partGeom,
-      volumeCm3: p.model.volumeCm3,
-    });
+    if (p.model.components && p.model.components.length > 1) {
+      for (const sub of p.model.components) {
+        compCounter++;
+        components.push({
+          id: `plate-obj-${compCounter}`,
+          name: sub.name,
+          geometry: shiftGeometryXZ(sub.geometry, dx, dz),
+          volumeCm3: sub.volumeCm3,
+        });
+      }
+    } else {
+      compCounter++;
+      components.push({
+        id: `plate-obj-${compCounter}`,
+        name: cleanName || `Object ${compCounter}`,
+        geometry: shiftGeometryXZ(p.model.geometry, dx, dz),
+        volumeCm3: p.model.volumeCm3,
+      });
+    }
   }
 
   const geometry = new THREE.BufferGeometry();
@@ -895,8 +1157,8 @@ function combineModelsOnPlate(
   geometry.computeBoundingSphere();
 
   return {
-    fileName: `${archiveName} (${models.length} parts)`,
-    format: 'ZIP',
+    fileName: `${archiveName} (${components.length} objects)`,
+    format,
     geometry,
     volumeCm3: Math.round(totalVolumeCm3 * 100) / 100,
     surfaceAreaCm2: Math.round(totalSurfaceAreaCm2 * 100) / 100,
@@ -979,7 +1241,8 @@ async function parseZipBuffer(
 
   const combinedModel = combineModelsOnPlate(
     parsedParts.map((p) => p.model),
-    archiveName
+    archiveName,
+    'ZIP'
   );
   const allOption: ZipPartOption = {
     id: '__ALL__',
@@ -1042,6 +1305,43 @@ export async function parseModelFile(file: File): Promise<ParsedModel> {
   }
   throw new Error(
     'Unsupported file format. Please upload .STL, .3MF, .OBJ, or .ZIP.'
+  );
+}
+
+/**
+ * Parses one or multiple uploaded 3D files and arranges them on the build plate
+ * as individually colorable objects.
+ */
+export async function parseModelFiles(files: File[]): Promise<ParsedModel> {
+  if (files.length === 0) {
+    throw new Error('No 3D files selected.');
+  }
+  if (files.length === 1) {
+    return parseModelFile(files[0]);
+  }
+  const parsed: ParsedModel[] = [];
+  for (const file of files.slice(0, 20)) {
+    parsed.push(await parseModelFile(file));
+  }
+  return combineModelsOnPlate(parsed, 'Multi-Object Plate', parsed[0].format);
+}
+
+/**
+ * Appends one or more new 3D files onto an existing build plate as additional colorable objects.
+ */
+export async function appendModelFiles(
+  existing: ParsedModel,
+  newFiles: File[]
+): Promise<ParsedModel> {
+  if (newFiles.length === 0) return existing;
+  const added: ParsedModel[] = [];
+  for (const file of newFiles.slice(0, 20)) {
+    added.push(await parseModelFile(file));
+  }
+  return combineModelsOnPlate(
+    [existing, ...added],
+    'Multi-Object Plate',
+    existing.format
   );
 }
 

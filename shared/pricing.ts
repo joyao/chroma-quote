@@ -219,11 +219,12 @@ export function calculateServerQuote(
         )
       );
 
-  // In MakerWorld direct-spec mode, MakerWorld's reported total weight already includes its sliced purge/tower,
-  // unless user explicitly configures extra swaps beyond 0 in our calculator.
+  // Sequential Print-by-Object / pure Layer-Split only switches once per color (no prime tower needed)
+  const needsPrimeTower = effectiveSwaps > activeColors.length - 1;
   const totalPurgeGramsAllColors =
     isMulticolor && !useDirectMetrics
-      ? (effectiveSwaps * pricing.amsPurgeGramsPerSwap + pricing.amsPrimeTowerGrams) *
+      ? (effectiveSwaps * pricing.amsPurgeGramsPerSwap +
+          (needsPrimeTower ? pricing.amsPrimeTowerGrams : 0)) *
         batchPlates
       : 0;
 

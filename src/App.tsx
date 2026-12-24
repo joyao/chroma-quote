@@ -16,8 +16,9 @@ import {
   type ApiConnectionMode,
 } from './lib/api';
 import {
+  appendModelFiles,
   createSampleModel,
-  parseModelFile,
+  parseModelFiles,
   selectZipPart,
   type ParsedModel,
 } from './lib/meshParser';
@@ -95,15 +96,34 @@ export function App() {
     });
   };
 
-  const handleFileSelected = async (file: File) => {
+  const handleFilesSelected = async (files: File[]) => {
+    if (files.length === 0) return;
     setParsing(true);
     setParseError(null);
     try {
-      const parsed = await parseModelFile(file);
+      const parsed = await parseModelFiles(files);
       setModel(parsed);
     } catch (err) {
       setParseError(
         err instanceof Error ? err.message : 'Unable to parse 3D file.'
+      );
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const handleAppendFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setParsing(true);
+    setParseError(null);
+    try {
+      const parsed = model
+        ? await appendModelFiles(model, files)
+        : await parseModelFiles(files);
+      setModel(parsed);
+    } catch (err) {
+      setParseError(
+        err instanceof Error ? err.message : 'Unable to add 3D object.'
       );
     } finally {
       setParsing(false);
@@ -155,7 +175,8 @@ export function App() {
             colors={colors}
             onChangeColors={setColors}
             locale={locale}
-            onFileSelected={handleFileSelected}
+            onFilesSelected={handleFilesSelected}
+            onAppendFiles={handleAppendFiles}
             onLoadSample={handleLoadSample}
             onSelectZipPart={handleSelectZipPart}
           />

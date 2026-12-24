@@ -90,7 +90,8 @@ interface QuoteViewProps {
   colors: ColorAllocationInput[];
   onChangeColors: (next: ColorAllocationInput[]) => void;
   locale: Locale;
-  onFileSelected: (file: File) => void;
+  onFilesSelected: (files: File[]) => void;
+  onAppendFiles: (files: File[]) => void;
   onLoadSample: (kind: 'planter' | 'bracket') => void;
   onSelectZipPart: (partId: string) => void;
 }
@@ -103,12 +104,14 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   colors,
   onChangeColors,
   locale,
-  onFileSelected,
+  onFilesSelected,
+  onAppendFiles,
   onLoadSample,
   onSelectZipPart,
 }) => {
   const t = TRANSLATIONS[locale];
   const mwFileInputRef = useRef<HTMLInputElement | null>(null);
+  const appendFileInputRef = useRef<HTMLInputElement | null>(null);
   const lastMatched3mfRef = useRef<string | null>(null);
 
   const [sourceMode, setSourceMode] = useState<'file' | 'makerworld'>('file');
@@ -130,7 +133,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [infillPercent, setInfillPercent] = useState(15);
   const [wallLoops, setWallLoops] = useState(3);
   const [supports, setSupports] = useState<SupportLevel>('none');
-  const [multicolorMode, setMulticolorMode] = useState<'component' | 'layer' | 'painted'>('layer');
+  const [multicolorMode, setMulticolorMode] = useState<'component' | 'layer' | 'painted'>('component');
+  const [printByObjectSequential, setPrintByObjectSequential] = useState(true);
   const [componentColorMap, setComponentColorMap] = useState<Record<string, string>>({});
   const [colorChanges, setColorChanges] = useState(18);
   const [selectedExtraFeeIds, setSelectedExtraFeeIds] = useState<string[]>([]);
@@ -248,12 +252,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   );
 
   const hasComponents = Boolean(model?.components && model.components.length > 1);
-  const isComponentColorMode = hasComponents && multicolorMode === 'component';
+  const isComponentColorMode = Boolean(model && multicolorMode === 'component');
 
   // Auto-initialize per-component filament assignments when a multi-component model is loaded
   useEffect(() => {
     if (!model?.components || model.components.length <= 1) {
-      setMulticolorMode((prev) => (prev === 'component' ? 'layer' : prev));
       return;
     }
 
@@ -503,7 +506,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           })),
           colorChanges:
             effectiveFilamentsForQuote.length > 1
-              ? multicolorMode === 'layer'
+              ? multicolorMode === 'layer' ||
+                (multicolorMode === 'component' && printByObjectSequential)
                 ? effectiveFilamentsForQuote.length - 1
                 : colorChanges
               : 0,
@@ -542,6 +546,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     supports,
     effectiveFilamentsForQuote,
     multicolorMode,
+    printByObjectSequential,
     colorChanges,
     selectedExtraFeeIds,
     effectiveSelectedControls,
@@ -932,11 +937,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   <input
                     ref={mwFileInputRef}
                     type="file"
+                    multiple
                     style={{ display: 'none' }}
                     onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        onFileSelected(file);
+                      const files = Array.from(e.target.files || []);
+                      if (files.length > 0) {
+                        onFilesSelected(files);
                         setSourceMode('file');
                         e.target.value = '';
                       }
@@ -1035,7 +1041,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               model={model}
               selectedFilaments={resolvedSelectedFilaments}
               componentFilaments={resolvedComponentFilaments}
-              colorByComponent={isComponentColorMode}
+              colorByComponent={isComponentColorMode && hasComponents}
               scalePercent={scalePercent}
               printer={catalog.printer}
               fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
@@ -1043,7 +1049,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               parsing={parsing}
               error={parseError}
               locale={locale}
-              onFileSelected={onFileSelected}
+              onFilesSelected={onFilesSelected}
+              onAppendFiles={onAppendFiles}
               onLoadSample={onLoadSample}
             />
 
@@ -1165,9 +1172,10 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           </div>
           <div className="quick-swatch-grid">
             {catalog.filaments.map((f) => {
-              const primaryActiveId = isComponentColorMode && model?.components?.[0]
-                ? componentColorMap[model.components[0].id]
-                : colors[0]?.filamentId;
+              const primaryActiveId =
+                isComponentColorMode && hasComponents && model?.components?.[0]
+                  ? componentColorMap[model.components[0].id]
+                  : colors[0]?.filamentId;
               const isSelected = primaryActiveId === f.id;
               return (
                 <button
@@ -1179,7 +1187,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   }`}
                   onClick={() => {
                     handleChangeSlotFilament(0, f.id);
-                    if (isComponentColorMode && model?.components?.[0]) {
+                    if (isComponentColorMode && hasComponents && model?.components?.[0]) {
                       handleChangeComponentFilament(model.components[0].id, f.id);
                     }
                   }}
@@ -1202,15 +1210,30 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
       {/* Right Column: Configuration + Live Quote Breakdown */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-        {/* 1. Filaments & AMS Multicolor */}
+        {/* 1. Filaments & Print by Object / AMS Multicolor */}
         <div className="surface-card">
           <div className="card-section">
+            <input
+              ref={appendFileInputRef}
+              id="input-append-plate-object"
+              type="file"
+              multiple
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []);
+                if (files.length > 0) {
+                  onAppendFiles(files);
+                  e.target.value = '';
+                }
+              }}
+            />
+
             <div className="section-heading">
               <span className="section-heading-left">
                 <Palette size={15} />
                 <span>{t.sectionColors}</span>
               </span>
-              {isComponentColorMode ? (
+              {isComponentColorMode && hasComponents ? (
                 <button
                   type="button"
                   id="btn-match-all-components"
@@ -1220,6 +1243,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   <span>{t.componentMatchAll}</span>
                 </button>
               ) : (
+                !isComponentColorMode &&
                 colors.length < 4 && (
                   <button
                     type="button"
@@ -1234,21 +1258,26 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               )}
             </div>
             <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--ink-muted)' }}>
-              {isComponentColorMode ? t.componentColorHint : t.amsHint}
+              {isComponentColorMode
+                ? hasComponents
+                  ? t.componentColorHint
+                  : t.componentSingleHint
+                : t.amsHint}
             </p>
 
-            {(hasComponents || colors.length > 1) && (
+            {(model || colors.length > 1) && (
               <div className="field" style={{ marginBottom: 12 }}>
                 <span className="field-label">{t.multicolorModeLabel}</span>
                 <div className="segmented" role="group" aria-label={t.multicolorModeLabel}>
-                  {hasComponents && (
+                  {model && (
                     <button
                       type="button"
                       id="btn-multicolor-component"
                       className={`segmented-btn ${multicolorMode === 'component' ? 'active' : ''}`}
                       onClick={() => setMulticolorMode('component')}
                     >
-                      {t.multicolorModeComponent} ({model!.components!.length})
+                      {t.multicolorModeComponent}
+                      {hasComponents ? ` (${model.components!.length})` : ''}
                     </button>
                   )}
                   <button
@@ -1277,20 +1306,89 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               </div>
             )}
 
-            {isComponentColorMode && model?.components ? (
+            {isComponentColorMode && model ? (
               <div className="ams-slots-list" id="component-color-list">
-                {(() => {
-                  const totalCompVol =
-                    model.components.reduce((sum, c) => sum + Math.max(0.1, c.volumeCm3), 0) || 1;
-                  return model.components.map((comp, idx) => {
+                {hasComponents && model.components ? (
+                  (() => {
+                    const totalCompVol =
+                      model.components.reduce(
+                        (sum, c) => sum + Math.max(0.1, c.volumeCm3),
+                        0
+                      ) || 1;
+                    return model.components.map((comp, idx) => {
+                      const fil =
+                        resolvedComponentFilaments[comp.id] || catalog.filaments[0];
+                      const volPct = Math.max(
+                        1,
+                        Math.round(
+                          (Math.max(0.1, comp.volumeCm3) / totalCompVol) * 100
+                        )
+                      );
+                      return (
+                        <div key={comp.id} className="ams-slot-row">
+                          <span
+                            className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
+                            style={{
+                              backgroundColor: fil?.colorHex || '#888',
+                              width: 34,
+                              height: 34,
+                            }}
+                          />
+
+                          <div className="ams-slot-controls">
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: 'var(--ink-primary)',
+                              }}
+                            >
+                              <span>{comp.name}</span>
+                              <span
+                                className="mono"
+                                style={{ fontSize: 11, color: 'var(--ink-muted)' }}
+                              >
+                                {volPct}% · {comp.volumeCm3.toFixed(1)} cm³
+                              </span>
+                            </div>
+                            <select
+                              id={`select-component-color-${idx}`}
+                              aria-label={comp.name}
+                              className="select"
+                              value={fil?.id || ''}
+                              onChange={(e) =>
+                                handleChangeComponentFilament(comp.id, e.target.value)
+                              }
+                            >
+                              {catalog.filaments.map((f) => (
+                                <option key={f.id} value={f.id}>
+                                  [{f.material}] {f.brand} —{' '}
+                                  {locale === 'zh-TW' ? f.nameZh : f.name} ({f.finish})
+                                  {f.stockStatus === 'out_of_stock'
+                                    ? ` [${t.stockOut}]`
+                                    : f.stockStatus === 'low_stock'
+                                    ? ` [${t.stockLow}]`
+                                    : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <span className="badge badge-neutral mono">#{idx + 1}</span>
+                        </div>
+                      );
+                    });
+                  })()
+                ) : (
+                  (() => {
                     const fil =
-                      resolvedComponentFilaments[comp.id] || catalog.filaments[0];
-                    const volPct = Math.max(
-                      1,
-                      Math.round((Math.max(0.1, comp.volumeCm3) / totalCompVol) * 100)
-                    );
+                      resolvedSelectedFilaments[0]?.filament || catalog.filaments[0];
                     return (
-                      <div key={comp.id} className="ams-slot-row">
+                      <div className="ams-slot-row">
                         <span
                           className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
                           style={{
@@ -1299,7 +1397,6 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                             height: 34,
                           }}
                         />
-
                         <div className="ams-slot-controls">
                           <div
                             style={{
@@ -1312,18 +1409,23 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                               color: 'var(--ink-primary)',
                             }}
                           >
-                            <span>{comp.name}</span>
-                            <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                              {volPct}% · {comp.volumeCm3.toFixed(1)} cm³
+                            <span className="chip-text-truncate">
+                              {model.fileName.replace(/\.(stl|3mf|obj)$/i, '')}
+                            </span>
+                            <span
+                              className="mono"
+                              style={{ fontSize: 11, color: 'var(--ink-muted)' }}
+                            >
+                              100% · {model.volumeCm3.toFixed(1)} cm³
                             </span>
                           </div>
                           <select
-                            id={`select-component-color-${idx}`}
-                            aria-label={comp.name}
+                            id="select-component-color-0"
+                            aria-label={model.fileName}
                             className="select"
                             value={fil?.id || ''}
                             onChange={(e) =>
-                              handleChangeComponentFilament(comp.id, e.target.value)
+                              handleChangeSlotFilament(0, e.target.value)
                             }
                           >
                             {catalog.filaments.map((f) => (
@@ -1339,12 +1441,23 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                             ))}
                           </select>
                         </div>
-
-                        <span className="badge badge-neutral mono">#{idx + 1}</span>
+                        <span className="badge badge-neutral mono">#1</span>
                       </div>
                     );
-                  });
-                })()}
+                  })()
+                )}
+
+                <button
+                  type="button"
+                  id="btn-add-plate-object"
+                  className="btn btn-secondary btn-sm"
+                  style={{ width: '100%' }}
+                  disabled={parsing}
+                  onClick={() => appendFileInputRef.current?.click()}
+                >
+                  <Plus size={14} />
+                  <span>{t.componentAddFileBtn}</span>
+                </button>
               </div>
             ) : (
               <div className="ams-slots-list">
@@ -1465,7 +1578,53 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             )}
 
             {effectiveFilamentsForQuote.length > 1 &&
-              (multicolorMode === 'layer' ? (
+              (isComponentColorMode ? (
+                <div style={{ marginTop: 12 }}>
+                  <label
+                    className={`addon-item ${printByObjectSequential ? 'checked' : ''}`}
+                    style={{ alignItems: 'center' }}
+                  >
+                    <div className="addon-left">
+                      <input
+                        id="checkbox-print-by-object-seq"
+                        type="checkbox"
+                        checked={printByObjectSequential}
+                        onChange={(e) => setPrintByObjectSequential(e.target.checked)}
+                      />
+                      <div>
+                        <div className="addon-name" style={{ fontSize: 12.5 }}>
+                          {t.printByObjectSeqLabel}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="badge badge-ok mono">
+                      {printByObjectSequential
+                        ? `${effectiveFilamentsForQuote.length - 1} swaps · ${t.printByObjectSeqBadge}`
+                        : `${colorChanges} swaps`}
+                    </span>
+                  </label>
+
+                  {!printByObjectSequential && (
+                    <div className="field" style={{ marginTop: 10 }}>
+                      <div className="field-label">
+                        <span>{t.colorChanges}</span>
+                        <span className="mono">{colorChanges} swaps</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={effectiveFilamentsForQuote.length - 1}
+                        max={300}
+                        value={colorChanges}
+                        style={{ accentColor: 'var(--accent)' }}
+                        onChange={(e) => setColorChanges(Number(e.target.value))}
+                      />
+                      <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                        {t.colorChangesHint}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ) : multicolorMode === 'layer' ? (
                 <div
                   className="field-label"
                   style={{
