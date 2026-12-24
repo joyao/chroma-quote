@@ -33,39 +33,85 @@ interface Viewport3DProps {
   onLoadSample: (kind: 'planter' | 'bracket') => void;
 }
 
+interface LayerBandUniforms {
+  bandCount: number;
+  minY: number;
+  maxY: number;
+  bandMaxT: [number, number, number, number];
+  bandColors: [THREE.Color, THREE.Color, THREE.Color, THREE.Color];
+}
+
+function computeLayerBands(
+  geom: THREE.BufferGeometry,
+  filaments: Array<{ filament: PublicFilament; sharePercent: number }>
+): LayerBandUniforms {
+  geom.computeBoundingBox();
+  const minY = geom.boundingBox?.min.y ?? 0;
+  const maxY = geom.boundingBox?.max.y ?? 1;
+
+  const list = filaments.slice(0, 4);
+  const totalShare =
+    list.reduce((acc, item) => acc + Math.max(1, item.sharePercent), 0) || 100;
+
+  const bandMaxT: [number, number, number, number] = [1, 1, 1, 1];
+  const fallbackColor = new THREE.Color(list[0]?.filament.colorHex || '#c75b39');
+  const bandColors: [THREE.Color, THREE.Color, THREE.Color, THREE.Color] = [
+    fallbackColor.clone(),
+    fallbackColor.clone(),
+    fallbackColor.clone(),
+    fallbackColor.clone(),
+  ];
+
+  let accum = 0;
+  for (let i = 0; i < list.length; i++) {
+    accum += Math.max(1, list[i].sharePercent) / totalShare;
+    bandMaxT[i] = i === list.length - 1 ? 1.01 : accum;
+    bandColors[i] = new THREE.Color(list[i].filament.colorHex);
+  }
+
+  return {
+    bandCount: list.length,
+    minY,
+    maxY,
+    bandMaxT,
+    bandColors,
+  };
+}
+
 function buildMaterialForFilament(
   hex: string,
   finish: FinishType,
   wireframe: boolean,
-  useVertexColors: boolean
+  layerBands: LayerBandUniforms | null
 ): THREE.MeshPhysicalMaterial {
-  const baseColor = useVertexColors ? 0xffffff : hex;
+  const isMultiLayer = Boolean(layerBands && layerBands.bandCount > 1);
+  const baseColor = isMultiLayer ? 0xffffff : hex;
 
+  let mat: THREE.MeshPhysicalMaterial;
   switch (finish) {
     case 'Silk':
-      return new THREE.MeshPhysicalMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: baseColor,
-        vertexColors: useVertexColors,
         roughness: 0.24,
         metalness: 0.58,
         clearcoat: 0.45,
         clearcoatRoughness: 0.18,
         wireframe,
       });
+      break;
     case 'Glossy':
-      return new THREE.MeshPhysicalMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: baseColor,
-        vertexColors: useVertexColors,
         roughness: 0.22,
         metalness: 0.05,
         clearcoat: 0.65,
         clearcoatRoughness: 0.16,
         wireframe,
       });
+      break;
     case 'Translucent':
-      return new THREE.MeshPhysicalMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: baseColor,
-        vertexColors: useVertexColors,
         roughness: 0.18,
         metalness: 0.0,
         transparent: true,
@@ -73,64 +119,73 @@ function buildMaterialForFilament(
         clearcoat: 0.5,
         wireframe,
       });
+      break;
     case 'Sparkle':
-      return new THREE.MeshPhysicalMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: baseColor,
-        vertexColors: useVertexColors,
         roughness: 0.46,
         metalness: 0.34,
         clearcoat: 0.3,
         wireframe,
       });
+      break;
     case 'Matte':
     default:
-      return new THREE.MeshPhysicalMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: baseColor,
-        vertexColors: useVertexColors,
         roughness: 0.84,
         metalness: 0.02,
         clearcoat: 0.04,
         wireframe,
       });
-  }
-}
-
-function applyAmsBandColors(
-  baseGeom: THREE.BufferGeometry,
-  filaments: Array<{ filament: PublicFilament; sharePercent: number }>
-): THREE.BufferGeometry {
-  const geom = baseGeom.clone();
-  if (filaments.length <= 1) return geom;
-
-  const pos = geom.getAttribute('position');
-  geom.computeBoundingBox();
-  const minY = geom.boundingBox?.min.y ?? 0;
-  const maxY = geom.boundingBox?.max.y ?? 1;
-  const spanY = Math.max(0.001, maxY - minY);
-
-  const totalShare =
-    filaments.reduce((acc, item) => acc + Math.max(1, item.sharePercent), 0) || 100;
-  const thresholds: Array<{ maxT: number; color: THREE.Color }> = [];
-  let accum = 0;
-  for (const item of filaments) {
-    accum += Math.max(1, item.sharePercent) / totalShare;
-    thresholds.push({ maxT: accum, color: new THREE.Color(item.filament.colorHex) });
+      break;
   }
 
-  const colors = new Float32Array(pos.count * 3);
-  for (let i = 0; i < pos.count; i++) {
-    const y = pos.getY(i);
-    const t = Math.max(0, Math.min(1, (y - minY) / spanY));
-    const bucket =
-      thresholds.find((entry) => t <= entry.maxT) ||
-      thresholds[thresholds.length - 1];
-    colors[i * 3] = bucket.color.r;
-    colors[i * 3 + 1] = bucket.color.g;
-    colors[i * 3 + 2] = bucket.color.b;
+  // Per-pixel crisp horizontal layer color separation (no blurry vertex interpolation)
+  if (isMultiLayer && layerBands) {
+    mat.customProgramCacheKey = () => 'chroma-layer-bands-v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uBandCount = { value: layerBands.bandCount };
+      shader.uniforms.uMinY = { value: layerBands.minY };
+      shader.uniforms.uMaxY = { value: layerBands.maxY };
+      shader.uniforms.uBandMaxT = { value: layerBands.bandMaxT };
+      shader.uniforms.uBandColors = { value: layerBands.bandColors };
+
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying float vLayerY;')
+        .replace(
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\nvLayerY = position.y;'
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+varying float vLayerY;
+uniform int uBandCount;
+uniform float uMinY;
+uniform float uMaxY;
+uniform float uBandMaxT[4];
+uniform vec3 uBandColors[4];`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+if (uBandCount > 1) {
+  float layerSpan = max(0.0001, uMaxY - uMinY);
+  float layerT = clamp((vLayerY - uMinY) / layerSpan, 0.0, 1.0);
+  vec3 layerCol = uBandColors[0];
+  if (uBandCount > 1 && layerT > uBandMaxT[0]) layerCol = uBandColors[1];
+  if (uBandCount > 2 && layerT > uBandMaxT[1]) layerCol = uBandColors[2];
+  if (uBandCount > 3 && layerT > uBandMaxT[2]) layerCol = uBandColors[3];
+  diffuseColor.rgb *= layerCol;
+}`
+        );
+    };
   }
 
-  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  return geom;
+  return mat;
 }
 
 export const Viewport3D: React.FC<Viewport3DProps> = ({
@@ -326,15 +381,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     const primary = selectedFilaments[0]?.filament;
     const isMulticolor = selectedFilaments.length > 1;
-    const geom = isMulticolor
-      ? applyAmsBandColors(model.geometry, selectedFilaments)
-      : model.geometry.clone();
+    const geom = model.geometry.clone();
+    const layerBands = isMulticolor
+      ? computeLayerBands(geom, selectedFilaments)
+      : null;
 
     const material = buildMaterialForFilament(
       primary?.colorHex || '#c75b39',
       primary?.finish || 'Matte',
       wireframe,
-      isMulticolor
+      layerBands
     );
 
     const mesh = new THREE.Mesh(geom, material);

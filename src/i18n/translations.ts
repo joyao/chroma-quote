@@ -60,11 +60,15 @@ export const TRANSLATIONS = {
 
     // Filament & AMS
     sectionColors: '線材與 AMS 多色設定',
-    amsHint: '最多可選 4 色模擬 AMS 多色列印，系統會自動計入沖洗廢料與換料時間。',
+    amsHint: '最多可選 4 色，支援「分層換色（依高度/層數）」或「AMS 多色混印」。',
     addColor: '新增 AMS 顏色',
     primaryColor: '主色',
     colorSlot: '顏色',
     colorShare: '比例',
+    multicolorModeLabel: '多色分色方式',
+    multicolorModeLayer: '分層換色（依層數高度）',
+    multicolorModePainted: 'AMS 多色混印（層內換色）',
+    layerSplitHint: '純分層換色僅於層高交界處切換 1 次線材，幾乎不產生沖洗廢料。',
     colorChanges: '預估換色次數',
     colorChangesHint: '依模型高度與分色複雜度估算（每次換色皆計入沖洗料與時間）',
     selectFilament: '選擇線材',
@@ -220,11 +224,15 @@ export const TRANSLATIONS = {
 
     // Filament & AMS
     sectionColors: 'Filaments & AMS Multicolor',
-    amsHint: 'Select up to 4 spools for AMS multicolor printing. Purge waste and swap time are factored automatically.',
+    amsHint: 'Select up to 4 spools — choose Layer-by-Layer Split (by Z height) or AMS Painted Multicolor.',
     addColor: 'Add AMS Color',
     primaryColor: 'Primary',
     colorSlot: 'Color',
     colorShare: 'Share',
+    multicolorModeLabel: 'Multicolor Method',
+    multicolorModeLayer: 'Layer Split (By Z Height)',
+    multicolorModePainted: 'AMS Painted (Multi-swap)',
+    layerSplitHint: 'Pure layer-height color changes only swap once per band — minimal flush waste.',
     colorChanges: 'Estimated Color Swaps',
     colorChangesHint: 'Estimated filament changes across layers (adds flush waste & swap duration)',
     selectFilament: 'Select Filament',

@@ -3,7 +3,8 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
 [vars]
-# Comma-separated allowed frontend origins (e.g. "https://joyao.github.io,http://localhost:5173")
+# Comma-separated allowed frontend origins.
+# Replace joyao.github.io with your own GitHub Pages or custom domain when self-hosting.
 ALLOWED_ORIGINS = "https://joyao.github.io,http://localhost:5173,http://127.0.0.1:5173"
 
 # Bind your Cloudflare D1 database after running:

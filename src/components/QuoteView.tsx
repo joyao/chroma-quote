@@ -130,6 +130,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [infillPercent, setInfillPercent] = useState(15);
   const [wallLoops, setWallLoops] = useState(3);
   const [supports, setSupports] = useState<SupportLevel>('none');
+  const [multicolorMode, setMulticolorMode] = useState<'layer' | 'painted'>('layer');
   const [colorChanges, setColorChanges] = useState(18);
   const [selectedExtraFeeIds, setSelectedExtraFeeIds] = useState<string[]>([]);
   const [selectedControls, setSelectedControls] = useState<
@@ -426,7 +427,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             filamentId: s.filament.id,
             sharePercent: s.sharePercent,
           })),
-          colorChanges: resolvedSelectedFilaments.length > 1 ? colorChanges : 0,
+          colorChanges:
+            resolvedSelectedFilaments.length > 1
+              ? multicolorMode === 'layer'
+                ? resolvedSelectedFilaments.length - 1
+                : colorChanges
+              : 0,
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
           ...(directMetrics ? { directMetrics } : {}),
@@ -461,6 +467,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     wallLoops,
     supports,
     resolvedSelectedFilaments,
+    multicolorMode,
     colorChanges,
     selectedExtraFeeIds,
     effectiveSelectedControls,
@@ -1117,100 +1124,179 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               {t.amsHint}
             </p>
 
-            <div className="ams-slots-list">
-              {colors.map((slot, idx) => {
-                const fil = filamentById.get(slot.filamentId) || catalog.filaments[0];
-                const normalizedPct = Math.round(
-                  (Math.max(1, slot.sharePercent) / totalShareSum) * 100
-                );
-                return (
-                  <div key={idx} className="ams-slot-row">
-                    <span
-                      className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
-                      style={{
-                        backgroundColor: fil?.colorHex || '#888',
-                        width: 34,
-                        height: 34,
-                      }}
-                    />
-
-                    <div className="ams-slot-controls">
-                      <select
-                        aria-label={`${t.colorSlot} ${idx + 1}`}
-                        className="select"
-                        value={slot.filamentId}
-                        onChange={(e) => handleChangeSlotFilament(idx, e.target.value)}
-                      >
-                        {catalog.filaments.map((f) => (
-                          <option key={f.id} value={f.id}>
-                            [{f.material}] {f.brand} —{' '}
-                            {locale === 'zh-TW' ? f.nameZh : f.name} ({f.finish})
-                            {f.stockStatus === 'out_of_stock'
-                              ? ` [${t.stockOut}]`
-                              : f.stockStatus === 'low_stock'
-                              ? ` [${t.stockLow}]`
-                              : ''}
-                          </option>
-                        ))}
-                      </select>
-
-                      {colors.length > 1 && (
-                        <div className="ams-share-row">
-                          <span>
-                            {t.colorShare} {idx + 1}
-                          </span>
-                          <input
-                            type="range"
-                            min={5}
-                            max={90}
-                            value={slot.sharePercent}
-                            onChange={(e) =>
-                              handleChangeSlotShare(idx, Number(e.target.value))
-                            }
-                          />
-                          <span className="mono" style={{ minWidth: 36, textAlign: 'right' }}>
-                            {normalizedPct}%
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {colors.length > 1 ? (
-                      <button
-                        type="button"
-                        className="btn btn-danger-ghost"
-                        aria-label="Remove color"
-                        onClick={() => handleRemoveAmsColor(idx)}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    ) : (
-                      <span className="badge badge-neutral">{t.primaryColor}</span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
             {colors.length > 1 && (
-              <div className="field" style={{ marginTop: 12 }}>
-                <div className="field-label">
-                  <span>{t.colorChanges}</span>
-                  <span className="mono">{colorChanges} swaps</span>
+              <div className="field" style={{ marginBottom: 12 }}>
+                <span className="field-label">{t.multicolorModeLabel}</span>
+                <div className="segmented" role="group" aria-label={t.multicolorModeLabel}>
+                  <button
+                    type="button"
+                    id="btn-multicolor-layer"
+                    className={`segmented-btn ${multicolorMode === 'layer' ? 'active' : ''}`}
+                    onClick={() => setMulticolorMode('layer')}
+                  >
+                    {t.multicolorModeLayer}
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-multicolor-painted"
+                    className={`segmented-btn ${multicolorMode === 'painted' ? 'active' : ''}`}
+                    onClick={() => setMulticolorMode('painted')}
+                  >
+                    {t.multicolorModePainted}
+                  </button>
                 </div>
-                <input
-                  type="range"
-                  min={colors.length - 1}
-                  max={300}
-                  value={colorChanges}
-                  style={{ accentColor: 'var(--accent)' }}
-                  onChange={(e) => setColorChanges(Number(e.target.value))}
-                />
-                <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                  {t.colorChangesHint}
-                </span>
               </div>
             )}
+
+            <div className="ams-slots-list">
+              {(() => {
+                const scaledZ = model
+                  ? model.dimensionsMm.z * (scalePercent / 100)
+                  : 0;
+                const totalLayers =
+                  scaledZ > 0 ? Math.max(1, Math.round(scaledZ / layerHeightMm)) : 0;
+                let accumShare = 0;
+                let prevEndLayer = 0;
+
+                return colors.map((slot, idx) => {
+                  const fil = filamentById.get(slot.filamentId) || catalog.filaments[0];
+                  const shareFrac = Math.max(1, slot.sharePercent) / totalShareSum;
+                  const startFrac = accumShare;
+                  const endFrac =
+                    idx === colors.length - 1
+                      ? 1
+                      : Math.min(1, accumShare + shareFrac);
+                  accumShare = endFrac;
+
+                  const normalizedPct = Math.round(shareFrac * 100);
+                  const startMm = (startFrac * scaledZ).toFixed(1);
+                  const endMm = (endFrac * scaledZ).toFixed(1);
+                  const startLayer =
+                    totalLayers > 0
+                      ? Math.min(totalLayers, prevEndLayer + 1)
+                      : 0;
+                  const endLayer =
+                    totalLayers > 0
+                      ? idx === colors.length - 1
+                        ? totalLayers
+                        : Math.max(startLayer, Math.round(endFrac * totalLayers))
+                      : 0;
+                  prevEndLayer = endLayer;
+
+                  return (
+                    <div key={idx} className="ams-slot-row">
+                      <span
+                        className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
+                        style={{
+                          backgroundColor: fil?.colorHex || '#888',
+                          width: 34,
+                          height: 34,
+                        }}
+                      />
+
+                      <div className="ams-slot-controls">
+                        <select
+                          aria-label={`${t.colorSlot} ${idx + 1}`}
+                          className="select"
+                          value={slot.filamentId}
+                          onChange={(e) => handleChangeSlotFilament(idx, e.target.value)}
+                        >
+                          {catalog.filaments.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              [{f.material}] {f.brand} —{' '}
+                              {locale === 'zh-TW' ? f.nameZh : f.name} ({f.finish})
+                              {f.stockStatus === 'out_of_stock'
+                                ? ` [${t.stockOut}]`
+                                : f.stockStatus === 'low_stock'
+                                ? ` [${t.stockLow}]`
+                                : ''}
+                            </option>
+                          ))}
+                        </select>
+
+                        {colors.length > 1 && (
+                          <>
+                            <div className="ams-share-row">
+                              <span>
+                                {t.colorShare} {idx + 1}
+                              </span>
+                              <input
+                                type="range"
+                                min={5}
+                                max={90}
+                                value={slot.sharePercent}
+                                onChange={(e) =>
+                                  handleChangeSlotShare(idx, Number(e.target.value))
+                                }
+                              />
+                              <span className="mono" style={{ minWidth: 36, textAlign: 'right' }}>
+                                {normalizedPct}%
+                              </span>
+                            </div>
+
+                            {totalLayers > 0 && multicolorMode === 'layer' && (
+                              <div
+                                className="mono"
+                                style={{ fontSize: 11, color: 'var(--ink-muted)' }}
+                              >
+                                Layer {startLayer}–{endLayer} · {startMm}–{endMm} mm
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      {colors.length > 1 ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost"
+                          aria-label="Remove color"
+                          onClick={() => handleRemoveAmsColor(idx)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      ) : (
+                        <span className="badge badge-neutral">{t.primaryColor}</span>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+
+            {colors.length > 1 &&
+              (multicolorMode === 'layer' ? (
+                <div
+                  className="field-label"
+                  style={{
+                    marginTop: 10,
+                    fontSize: 11.5,
+                    fontWeight: 500,
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  <span>{t.layerSplitHint}</span>
+                  <span className="mono">{colors.length - 1} swaps</span>
+                </div>
+              ) : (
+                <div className="field" style={{ marginTop: 12 }}>
+                  <div className="field-label">
+                    <span>{t.colorChanges}</span>
+                    <span className="mono">{colorChanges} swaps</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={colors.length - 1}
+                    max={300}
+                    value={colorChanges}
+                    style={{ accentColor: 'var(--accent)' }}
+                    onChange={(e) => setColorChanges(Number(e.target.value))}
+                  />
+                  <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                    {t.colorChangesHint}
+                  </span>
+                </div>
+              ))}
           </div>
 
           {/* 2. Print Settings & Optional Add-ons */}

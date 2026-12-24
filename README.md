@@ -1,90 +1,178 @@
-# ChromaQuote — 3D 列印個人色庫與即時估價系統
+# ChromaQuote
 
-**ChromaQuote** 是一套專為個人 3D 列印工作室打造的**線材色庫、庫存管理與即時報價系統**。  
-採用 **公開前端（GitHub Pages）+ 私有後端資料庫（Cloudflare Workers + D1 SQLite）** 架構——**永久免費、免綁信用卡**，同時將您的線材進價、剩餘克數、利潤率與額外加價規則完全隱藏在私有資料庫中，不對外公開原始資料。
+**Open-source 3D printing personal filament color catalog, spool inventory manager, and instant quote estimator.**
 
----
+ChromaQuote lets anyone with a 3D printer host their own public quoting site for **$0/month** while keeping internal business data completely private:
 
-## 核心功能 Features
-
-- **瀏覽器端 3D 幾何解析**：支援 `.STL`（Binary / ASCII）、`.3MF`、`.OBJ`，完全於訪客瀏覽器內計算精準體積（$\text{cm}^3$）、表面積（$\text{cm}^2$）與外框尺寸（mm），模型檔案無須上傳伺服器。
-- **MakerWorld 連結即時估價**：直接貼上 `makerworld.com` 模型連結（含 `#profileId`），自動擷取模型 ID、標題與公開配置資訊（若遇網站防護則無縫切換手動輸入頁面顯示之耗材克數與列印時間），手機免下載 `.3mf` 也能精準試算 NT$ 報價，並於複製估價單時自動附上原頁連結。
-- **互動式 Three.js 3D 預覽與手機最佳化介面**：內建 **Bambu Lab A1 (AMS lite) 256 × 256 × 256 mm** 擬真底板與尺寸檢查，依實際線材色號與表面材質（`Matte`、`Glossy`、`Silk`、`Translucent`、`Sparkle`）即時著色渲染；手機端支援底部導覽列、即時浮動估價條與 2 欄色票瀏覽。
-- **AMS 多色列印與沖洗料估算**：最多選擇 4 色模擬 AMS 多色分層預覽，自動計算換色沖洗廢料（g）、擦拭塔重量、換料耗時與多色處理費。
-- **個人線材色庫與庫存警示**：支援材質 / 質感 / 庫存篩選，估價時自動比對私有資料庫中的線材剩餘克數，庫存不足時即時顯示短缺克數提醒。
-- **透明 NT$ 報價與一鍵複製**：涵蓋線材、沖洗料、電費、機台折舊、上機整備費、私有資料庫額外加價、風險緩衝、利潤與最低接單價；支援一鍵複製 Line / Discord 估價單與列印 PDF，並內建 **繁體中文 / English** 雙語切換。
-- **密碼保護私有管理後台（Admin Studio）**：
-  - 管理線材色庫、每捲進價（NT$/kg）、剩餘克數（含快速 `-50g` 與補滿 1kg 按鈕）
-  - 調整印表機尺寸、瓦數、電費、機台費率、良率緩衝、利潤率與 AMS 參數
-  - 自訂 **列印參數與加值控制（Print Controls & Add-ons）**：可自由新增/編輯客戶在「列印參數與加值項目」看到的下拉選單（如 A1 快拆噴嘴 `0.4mm / 0.2mm +NT$ 120`、底板紋理、防撞紙盒包裝）與開關加值項（如頂面熨燙），並可為每個選項設定固定金額（NT$）、百分比（%）與工時倍率
-  - 自訂 **額外加價規則（Extra Fees）**：支援固定金額（NT$）或百分比（%），可設為自動觸發（每筆自動、啟用支撐、AMS 多色、長時程大件）或客戶可勾選加購項目（如 24h 急件、手工打磨）
+- **Public Frontend** → Hosted free on **GitHub Pages** (visitors upload `.STL`, `.3MF`, `.OBJ`, or `.ZIP` files — or paste a MakerWorld link — and get instant estimates).
+- **Private Database & Pricing Engine** → Hosted free on **Cloudflare Workers + D1 (SQLite)** (no credit card required). Your raw spool costs, remaining gram inventory, profit margins, failure buffers, and custom extra-fee rules live strictly inside your private D1 database — never exposed in your public GitHub repository.
 
 ---
 
-## 架構說明 Architecture (Public Frontend + Private Free DB)
+## Features
+
+### 3D Model Analysis & Preview (100% Client-Side)
+- **Supported Formats**: `.STL` (Binary & ASCII), `.3MF`, `.OBJ`, and `.ZIP` archives (auto-extracts multi-part kits, ignores `__MACOSX/`, packs all parts on the build plate, and includes a part switcher dropdown).
+- **Exact Bambu Studio / MakerWorld `.3MF` Metadata**: Reads `Metadata/slice_info.config` (and `Metadata/plate_*.json`) inside `.3mf` files to extract exact sliced weight (`g`), print time, plate count, and AMS filament colors — and auto-matches them against your personal filament library.
+- **Interactive Three.js 3D Preview**: Calibrated build plate with fit/overflow checks (default `256 × 256 × 256 mm` for Bambu Lab A1 + AMS lite, configurable for any printer) and realistic finish shaders (`Matte`, `Glossy`, `Silk`, `Translucent`, `Sparkle`).
+- **Crisp Per-Layer Multicolor & AMS Preview**: Per-pixel WebGL fragment shader renders razor-sharp horizontal layer color boundaries even on vertical walls. Supports both **Layer Split (by Z height / exact Layer # & mm ranges, minimal `N - 1` swaps)** and **AMS Painted (multi-swap)** modes.
+
+### MakerWorld Integration (Desktop & Mobile)
+- **MakerWorld Link Mode**: Paste a `makerworld.com` link (including `#profileId-...`) to attach the model and quote directly from sliced weight & print time.
+- **Mobile Smart Paste**: One-tap **Paste** button extracts MakerWorld links, titles, weights (`65g` / `65克`), and print times (`2h 15m` / `2小時15分`) from Bambu Handy share text or copied page text.
+- **1-Click Browser Bookmarklet & Shareable Links**: Drag the built-in bookmarklet to your desktop bookmarks bar to send any open MakerWorld page's title, cover preview photo, weight, print time, and URL straight to ChromaQuote via `?mw=...&g=...&m=...&img=...`.
+
+### Personal Filament Library & Transparent Quoting
+- **Visual Swatch Catalog**: Filterable by material (`PLA`, `PETG`, `ABS`, `TPU`, `ASA`), finish, and live stock status (`In Stock`, `Low Stock`, `Out of Stock`), with one-click **"Quote with Color"**.
+- **Spool Inventory Alerts**: Checks required filament weight (including AMS purge waste) against private spool balances and warns when a print exceeds remaining grams.
+- **Transparent Price Breakdown**: Computes material cost, AMS purge waste, electricity, machine wear/depreciation, setup fee, custom extra fees, failure-rate buffer, studio margin, and minimum order floor — with one-click **Copy Summary** (formatted for Line, Discord, email) and **Print / Save PDF**.
+- **Mobile-First & Bilingual**: Compact mobile header, bottom navigation bar, sticky live quote dock, card-based Admin tables, and built-in **English / Traditional Chinese (`繁體中文`)** toggle.
+
+### Password-Protected Admin Studio (Private D1 DB)
+- **Filaments & Spools**: Full CRUD with color picker, material/finish, private cost per kg, remaining grams progress bars, and quick `-50g` / `Refill` buttons.
+- **Printer & Pricing Rules**: Customize printer name, build volume (`X/Y/Z mm`), average wattage, electricity rate, machine hourly rate, setup fee, waste %, failure buffer %, profit margin %, minimum order price, AMS purge parameters, and public breakdown visibility.
+- **Provider-Controlled Print Parameters & Add-ons**: Create custom dropdown selectors (e.g., Nozzle Size `0.4mm / 0.2mm +extra`, Build Plate Texture, Packaging) and paid toggle add-ons (e.g., Top Surface Ironing) with fixed or percentage surcharges and print-time multipliers.
+- **Extra Fee Rules**: Configure automatic surcharges (always, supports enabled, AMS multicolor, large prints) or customer-selectable services (rush queue, sanding/finishing).
+
+---
+
+## Architecture
 
 ```text
 [Visitor Browser]
-   ├─ 解析 STL / 3MF / OBJ (Three.js + JSZip，檔案留在本機)
-   ├─ GET  /api/catalog  ──► 僅回傳公開色庫與庫存狀態（隱藏成本、剩餘克數、利潤與隱藏加價）
-   ├─ POST /api/quote    ──► 傳送模型幾何參數，由私有 Worker 讀取 D1 規則試算 NT$ 報價
-   └─ /api/admin/*       ──► 需通過 ADMIN_PASSWORD 簽發之 HMAC Token 才可讀寫私有 D1 資料表
+  ├─ Parses STL / 3MF / OBJ / ZIP locally (Three.js + JSZip — files never uploaded)
+  ├─ GET  /api/catalog            ──► Public filament swatches, stock status & selectable controls
+  │                                   (hides spool costs, remaining grams, margins & hidden fees)
+  ├─ POST /api/quote              ──► Sends geometry or slicer metrics; Worker calculates quote
+  │                                   server-side using private D1 tables
+  ├─ POST /api/makerworld/inspect ──► Parses MakerWorld URL & safely checks public metadata
+  └─ /api/admin/*                 ──► Protected by HMAC-SHA256 bearer token (ADMIN_PASSWORD secret)
 ```
 
-| 元件 | 託管方案 | 費用 | 可見性 |
+| Layer | Hosting | Cost | Visibility |
 | --- | --- | --- | --- |
-| 靜態前端 (`src/`) | **GitHub Pages** | 永久免費 | 公開（任何人皆可上傳模型估價） |
-| API 與私有資料庫 (`worker/`) | **Cloudflare Workers + D1** | 永久免費（免信用卡，100k req/日） | **私有**（成本、剩餘克數、加價規則皆藏於 D1） |
+| Frontend (`src/`) | **GitHub Pages** | Free forever | Public |
+| API & Database (`worker/`) | **Cloudflare Workers + D1** | Free tier (no credit card, 100k req/day) | **Private** |
 
 ---
 
-## 本機開發 Local Development
+## Local Development
 
-本機啟動 `npm run dev` 時，Vite 會透過內建 SQLite 橋接器（`.local-db/chroma-quote.sqlite`）自動執行與正式環境完全相同的 Worker API：
+Running `npm run dev` starts Vite alongside a built-in Node SQLite bridge ([server/localApiPlugin.ts](./server/localApiPlugin.ts)) that executes the exact same Cloudflare Worker API locally against `.local-db/chroma-quote.sqlite` (gitignored):
 
 ```bash
+git clone https://github.com/joyao/chroma-quote.git
+cd chroma-quote
 npm install
 npm run dev
 ```
 
-- 瀏覽器開啟 `http://localhost:5173`
-- 本機開發預設管理員密碼：`chroma-dev-admin`（可透過環境變數 `ADMIN_PASSWORD` 覆蓋）
+- Open `http://localhost:5173`
+- Default local Admin Studio password: `chroma-dev-admin` (override via `ADMIN_PASSWORD=... npm run dev`)
 
 ---
 
-## 免費上線部署指南 Free Production Deployment
+## Deploy Your Own Instance (Free)
 
-### 1. 部署私有後端 API 與 D1 資料庫（Cloudflare Workers 免費方案）
+Anyone can fork this repository and launch their own private-database instance in ~5 minutes:
 
-```bash
-cd worker
-npm install
+### Step 1 — Deploy the Private Cloudflare Worker + D1 Database
 
-# 1) 登入 Cloudflare（免費帳號，無須信用卡）
-npx wrangler login
+1. Fork this repository on GitHub and clone your fork.
+2. Install Wrangler dependencies and sign in to a free Cloudflare account (no credit card required):
 
-# 2) 建立私有 D1 SQLite 資料庫，並將回傳的 database_id 貼入 worker/wrangler.toml
-npx wrangler d1 create chroma-quote-db
+   ```bash
+   cd worker
+   npm install
+   npx wrangler login
+   ```
 
-# 3) 套用資料表結構與初始範例資料至遠端 D1
-npx wrangler d1 migrations apply chroma-quote-db --remote
+3. Create your private D1 SQLite database:
 
-# 4) 設定私有管理員密碼（絕不寫入 Git 儲存庫）
-npx wrangler secret put ADMIN_PASSWORD
-npx wrangler secret put TOKEN_SECRET
+   ```bash
+   npx wrangler d1 create chroma-quote-db
+   ```
 
-# 5) 部署 Worker，記下回傳的網址（例如 https://chroma-quote-api.<帳號>.workers.dev）
-npx wrangler deploy
+   Copy the `database_id` from the output into `worker/wrangler.toml` (replacing `REPLACE_WITH_YOUR_D1_DATABASE_ID`). Also update `ALLOWED_ORIGINS` in `worker/wrangler.toml` to include your GitHub Pages origin (e.g. `https://<your-username>.github.io`).
+
+4. Apply the schema migrations and initial seed data to your remote D1 database:
+
+   ```bash
+   npx wrangler d1 migrations apply chroma-quote-db --remote
+   ```
+
+5. Set your encrypted Admin secrets (never committed to Git):
+
+   ```bash
+   npx wrangler secret put ADMIN_PASSWORD
+   npx wrangler secret put TOKEN_SECRET
+   ```
+   - `ADMIN_PASSWORD`: The password you will use to sign into **Admin Studio**.
+   - `TOKEN_SECRET`: Any long random string (32+ characters) used to sign admin session tokens.
+
+6. Deploy the Worker:
+
+   ```bash
+   npx wrangler deploy
+   ```
+
+   Copy your deployed Worker URL (e.g. `https://chroma-quote-api.<your-subdomain>.workers.dev`) and verify `<YOUR_WORKER_URL>/api/health` returns `{"ok":true,...}`.
+
+### Step 2 — Enable GitHub Pages for the Public Frontend
+
+1. In your forked GitHub repository, go to **Settings → Pages** and set **Source** to **GitHub Actions**.
+2. Go to **Settings → Secrets and variables → Actions → Variables** and add a repository variable:
+   - **Name**: `VITE_API_BASE_URL`
+   - **Value**: Your deployed Worker URL (e.g. `https://chroma-quote-api.<your-subdomain>.workers.dev`, with no trailing slash).
+3. Push to `main` (or manually run **Deploy ChromaQuote to GitHub Pages** in the **Actions** tab).
+
+> **Tip:** Before `VITE_API_BASE_URL` is configured, the frontend automatically runs in **Local Demo Mode** using browser `localStorage` so you can preview the UI immediately.
+
+### Step 3 — Customize Your Studio
+
+Open your live site, switch to **Admin Studio**, sign in with your `ADMIN_PASSWORD`, and update:
+- Your **printer specs** (model name, build volume, wattage, hourly rate, setup fee, margin, minimum order)
+- Your **personal filament catalog** (colors, finishes, real spool purchase costs, remaining grams, AMS slots)
+- Your **custom print controls & extra fee rules**
+
+---
+
+## Project Structure
+
+```text
+chroma-quote/
+├── shared/                   # Shared TypeScript contracts, pricing engine & MakerWorld URL parser
+│   ├── types.ts
+│   ├── pricing.ts
+│   ├── makerworld.ts
+│   └── defaultData.ts
+├── src/                      # Public React + Vite + Three.js frontend (Vanilla CSS)
+│   ├── components/
+│   │   ├── Header.tsx        # Desktop header + mobile bottom navigation
+│   │   ├── Viewport3D.tsx    # Interactive Three.js studio preview & per-layer shader
+│   │   ├── QuoteView.tsx     # 3D File / ZIP / MakerWorld quoting & breakdown
+│   │   ├── CatalogView.tsx   # Visual filament swatch library
+│   │   └── AdminView.tsx     # Private DB management studio
+│   ├── lib/
+│   │   ├── meshParser.ts     # STL, OBJ, 3MF (incl. Bambu slice_info.config), and ZIP parser
+│   │   ├── bookmarklet.ts    # 1-click MakerWorld bookmarklet & shareable URL builder
+│   │   └── api.ts            # Typed API client with local demo fallback
+│   ├── i18n/translations.ts  # English & Traditional Chinese dictionary
+│   └── styles/index.css      # Responsive studio design system & print stylesheet
+├── worker/                   # Private Cloudflare Worker + D1 SQLite backend
+│   ├── wrangler.toml
+│   ├── migrations/           # 0001_init.sql, 0002_seed.sql, 0003_provider_controls.sql
+│   └── src/index.ts
+├── server/localApiPlugin.ts  # Local Node SQLite bridge for Vite dev server
+└── .github/workflows/        # Automated GitHub Pages deployment
 ```
 
-> 若您的前端使用自訂網域，請一併更新 `worker/wrangler.toml` 中的 `ALLOWED_ORIGINS`。
+---
 
-### 2. 啟用 GitHub Pages 公開前端
+## Contributing
 
-1. 前往本 GitHub Repo 的 **Settings → Pages**，將 **Source** 設為 **GitHub Actions**。
-2. 前往 **Settings → Secrets and variables → Actions → Variables**，新增一個 Repository Variable：
-   - Name: `VITE_API_BASE_URL`
-   - Value: 您的 Cloudflare Worker 網址（例如 `https://chroma-quote-api.<帳號>.workers.dev`，末尾不加 `/`）
-3. 推送至 `main` 或於 **Actions** 手動觸發 **Deploy ChromaQuote to GitHub Pages**，即可完成上線！
+Issues and pull requests are welcome! Feel free to open an issue for feature ideas (such as multi-currency support, additional slicer metadata parsers, or new printer presets).
 
-> 在設定 `VITE_API_BASE_URL` 之前，GitHub Pages 前端會自動進入「本機展示模式（Local Demo Mode）」，方便先預覽介面與 3D 互動功能。
+## License
+
+MIT — see [LICENSE](./LICENSE).
