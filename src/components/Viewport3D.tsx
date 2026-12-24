@@ -25,6 +25,8 @@ interface Viewport3DProps {
   selectedFilaments: Array<{ filament: PublicFilament; sharePercent: number }>;
   componentFilaments?: Record<string, PublicFilament>;
   colorByComponent?: boolean;
+  activeComponentId?: string | null;
+  onSelectComponent?: (componentId: string) => void;
   scalePercent: number;
   printer: PrinterBuildVolume;
   fitsBuildPlate: boolean;
@@ -197,6 +199,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   selectedFilaments,
   componentFilaments,
   colorByComponent = false,
+  activeComponentId = null,
+  onSelectComponent,
   scalePercent,
   printer,
   fitsBuildPlate,
@@ -212,6 +216,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const appendInputRef = useRef<HTMLInputElement | null>(null);
+  const onSelectComponentRef = useRef(onSelectComponent);
+  onSelectComponentRef.current = onSelectComponent;
 
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -295,6 +301,39 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     meshGroupRef.current = meshGroup;
     scene.add(meshGroup);
 
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    let downX = 0;
+    let downY = 0;
+
+    const onPointerDown = (ev: PointerEvent) => {
+      downX = ev.clientX;
+      downY = ev.clientY;
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (!onSelectComponentRef.current) return;
+      const dist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+      if (dist > 6) return; // Ignore orbit drags
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+
+      const hits = raycaster.intersectObjects(meshGroup.children, false);
+      const hitCompId = hits[0]?.object?.userData?.componentId as
+        | string
+        | undefined;
+      if (hitCompId) {
+        onSelectComponentRef.current(hitCompId);
+      }
+    };
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
     let animId = 0;
     const animate = () => {
       animId = requestAnimationFrame(animate);
@@ -316,6 +355,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     return () => {
       cancelAnimationFrame(animId);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
       resizeObserver.disconnect();
       controls.dispose();
       renderer.dispose();
@@ -400,7 +441,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           wireframe,
           null
         );
+        if (activeComponentId && comp.id === activeComponentId) {
+          compMat.emissive = new THREE.Color('#ffffff');
+          compMat.emissiveIntensity = 0.14;
+        }
         const compMesh = new THREE.Mesh(compGeom, compMat);
+        compMesh.userData.componentId = comp.id;
         compMesh.scale.setScalar(scale);
         compMesh.castShadow = true;
         compMesh.receiveShadow = true;
@@ -427,7 +473,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     meshGroup.add(mesh);
-  }, [model, selectedFilaments, componentFilaments, colorByComponent, scalePercent, wireframe]);
+  }, [model, selectedFilaments, componentFilaments, colorByComponent, activeComponentId, scalePercent, wireframe]);
 
   const focusCameraOnModel = () => {
     const camera = cameraRef.current;
@@ -592,6 +638,24 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         </div>
 
         <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
+
+        {colorByComponent && model?.components && model.components.length > 1 && (
+          <div
+            style={{
+              position: 'absolute',
+              left: 12,
+              bottom: 12,
+              zIndex: 4,
+              pointerEvents: 'none',
+            }}
+          >
+            <span className="viewport-chip" style={{ fontSize: 11.5 }}>
+              {locale === 'zh-TW'
+                ? `偵測到 ${model.components.length} 個物件 · 點擊 3D 物件即可選取上色`
+                : `${model.components.length} objects detected · Click any 3D object to select & paint`}
+            </span>
+          </div>
+        )}
 
         {!model && (
           <div className="upload-overlay">

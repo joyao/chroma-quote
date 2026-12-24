@@ -136,6 +136,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [multicolorMode, setMulticolorMode] = useState<'component' | 'layer' | 'painted'>('component');
   const [printByObjectSequential, setPrintByObjectSequential] = useState(true);
   const [componentColorMap, setComponentColorMap] = useState<Record<string, string>>({});
+  const [activeComponentId, setActiveComponentId] = useState<string | null>(null);
   const [colorChanges, setColorChanges] = useState(18);
   const [selectedExtraFeeIds, setSelectedExtraFeeIds] = useState<string[]>([]);
   const [selectedControls, setSelectedControls] = useState<
@@ -257,6 +258,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   // Auto-initialize per-component filament assignments when a multi-component model is loaded
   useEffect(() => {
     if (!model?.components || model.components.length <= 1) {
+      setActiveComponentId(null);
       return;
     }
 
@@ -280,6 +282,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       nextMap[comp.id] = paletteIds[idx % paletteIds.length];
     });
     setComponentColorMap(nextMap);
+    setActiveComponentId(model.components[0].id);
     setMulticolorMode('component');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.fileName, model?.components?.length]);
@@ -1042,6 +1045,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               selectedFilaments={resolvedSelectedFilaments}
               componentFilaments={resolvedComponentFilaments}
               colorByComponent={isComponentColorMode && hasComponents}
+              activeComponentId={isComponentColorMode && hasComponents ? activeComponentId : null}
+              onSelectComponent={setActiveComponentId}
               scalePercent={scalePercent}
               printer={catalog.printer}
               fitsBuildPlate={quote ? quote.fitsBuildPlate : true}
@@ -1152,60 +1157,73 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         )}
 
         {/* Quick Filament Swatch Strip right under the 3D viewport / MakerWorld panel */}
-        <div className="surface-card card-section no-print">
-          <div className="section-heading" style={{ marginBottom: 6 }}>
-            <span className="section-heading-left">
-              <Palette size={15} />
-              <span>
-                {locale === 'zh-TW' ? '快速預覽主色質感' : 'Quick Preview Primary Swatch'}
-              </span>
-            </span>
-            {effectiveFilamentsForQuote[0] && (
-              <span className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                {effectiveFilamentsForQuote[0].filament.brand} ·{' '}
-                {locale === 'zh-TW'
-                  ? effectiveFilamentsForQuote[0].filament.nameZh
-                  : effectiveFilamentsForQuote[0].filament.name}{' '}
-                ({effectiveFilamentsForQuote[0].filament.finish})
-              </span>
-            )}
-          </div>
-          <div className="quick-swatch-grid">
-            {catalog.filaments.map((f) => {
-              const primaryActiveId =
-                isComponentColorMode && hasComponents && model?.components?.[0]
-                  ? componentColorMap[model.components[0].id]
-                  : colors[0]?.filamentId;
-              const isSelected = primaryActiveId === f.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  title={`${f.brand} ${locale === 'zh-TW' ? f.nameZh : f.name} (${f.material} ${f.finish})`}
-                  className={`quick-swatch-btn ${isSelected ? 'selected' : ''} ${
-                    f.stockStatus === 'out_of_stock' ? 'out' : ''
-                  }`}
-                  onClick={() => {
-                    handleChangeSlotFilament(0, f.id);
-                    if (isComponentColorMode && hasComponents && model?.components?.[0]) {
-                      handleChangeComponentFilament(model.components[0].id, f.id);
-                    }
-                  }}
-                >
-                  <span
-                    className={`swatch-chip finish-${f.finish}`}
-                    style={{
-                      backgroundColor: f.colorHex,
-                      width: 28,
-                      height: 28,
-                      display: 'block',
-                    }}
-                  />
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        {(() => {
+          const activeComp =
+            isComponentColorMode && hasComponents && model?.components
+              ? model.components.find((c) => c.id === activeComponentId) ||
+                model.components[0]
+              : null;
+          const activeFil = activeComp
+            ? resolvedComponentFilaments[activeComp.id] || effectiveFilamentsForQuote[0]?.filament
+            : effectiveFilamentsForQuote[0]?.filament;
+
+          return (
+            <div className="surface-card card-section no-print">
+              <div className="section-heading" style={{ marginBottom: 6 }}>
+                <span className="section-heading-left">
+                  <Palette size={15} />
+                  <span>
+                    {activeComp
+                      ? locale === 'zh-TW'
+                        ? `點色票上色：${activeComp.name}`
+                        : `Paint ${activeComp.name}`
+                      : locale === 'zh-TW'
+                      ? '快速預覽主色質感'
+                      : 'Quick Preview Primary Swatch'}
+                  </span>
+                </span>
+                {activeFil && (
+                  <span className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                    {activeFil.brand} ·{' '}
+                    {locale === 'zh-TW' ? activeFil.nameZh : activeFil.name} ({activeFil.finish})
+                  </span>
+                )}
+              </div>
+              <div className="quick-swatch-grid">
+                {catalog.filaments.map((f) => {
+                  const isSelected = activeFil?.id === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      title={`${f.brand} ${locale === 'zh-TW' ? f.nameZh : f.name} (${f.material} ${f.finish})`}
+                      className={`quick-swatch-btn ${isSelected ? 'selected' : ''} ${
+                        f.stockStatus === 'out_of_stock' ? 'out' : ''
+                      }`}
+                      onClick={() => {
+                        if (activeComp) {
+                          handleChangeComponentFilament(activeComp.id, f.id);
+                        } else {
+                          handleChangeSlotFilament(0, f.id);
+                        }
+                      }}
+                    >
+                      <span
+                        className={`swatch-chip finish-${f.finish}`}
+                        style={{
+                          backgroundColor: f.colorHex,
+                          width: 28,
+                          height: 28,
+                          display: 'block',
+                        }}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Right Column: Configuration + Live Quote Breakdown */}
@@ -1324,8 +1342,19 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                           (Math.max(0.1, comp.volumeCm3) / totalCompVol) * 100
                         )
                       );
+                      const isActive = activeComponentId === comp.id;
                       return (
-                        <div key={comp.id} className="ams-slot-row">
+                        <div
+                          key={comp.id}
+                          className="ams-slot-row"
+                          onClick={() => setActiveComponentId(comp.id)}
+                          style={{
+                            cursor: 'pointer',
+                            borderColor: isActive ? 'var(--accent)' : undefined,
+                            background: isActive ? 'var(--bg-surface)' : undefined,
+                            boxShadow: isActive ? '0 0 0 2px var(--accent-soft)' : undefined,
+                          }}
+                        >
                           <span
                             className={`swatch-chip finish-${fil?.finish || 'Matte'}`}
                             style={{
@@ -1345,6 +1374,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                                 fontSize: 12,
                                 fontWeight: 600,
                                 color: 'var(--ink-primary)',
+                                flexWrap: 'wrap',
                               }}
                             >
                               <span>{comp.name}</span>
@@ -1352,7 +1382,10 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                                 className="mono"
                                 style={{ fontSize: 11, color: 'var(--ink-muted)' }}
                               >
-                                {volPct}% · {comp.volumeCm3.toFixed(1)} cm³
+                                {comp.dimensionsMm
+                                  ? `${comp.dimensionsMm.x}×${comp.dimensionsMm.y}×${comp.dimensionsMm.z}mm · `
+                                  : ''}
+                                {volPct}%
                               </span>
                             </div>
                             <select
@@ -1360,6 +1393,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                               aria-label={comp.name}
                               className="select"
                               value={fil?.id || ''}
+                              onFocus={() => setActiveComponentId(comp.id)}
                               onChange={(e) =>
                                 handleChangeComponentFilament(comp.id, e.target.value)
                               }
@@ -1378,7 +1412,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                             </select>
                           </div>
 
-                          <span className="badge badge-neutral mono">#{idx + 1}</span>
+                          <span
+                            className={`badge mono ${isActive ? 'badge-warn' : 'badge-neutral'}`}
+                          >
+                            #{idx + 1}
+                          </span>
                         </div>
                       );
                     });

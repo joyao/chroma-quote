@@ -33,6 +33,11 @@ export interface ModelComponent {
   name: string;
   geometry: THREE.BufferGeometry;
   volumeCm3: number;
+  dimensionsMm?: {
+    x: number;
+    y: number;
+    z: number;
+  };
 }
 
 export interface ParsedModel {
@@ -63,7 +68,11 @@ function buildComponentGeometry(
   cx: number,
   cy: number,
   minZ: number
-): { geometry: THREE.BufferGeometry; volumeCm3: number } {
+): {
+  geometry: THREE.BufferGeometry;
+  volumeCm3: number;
+  dimensionsMm: { x: number; y: number; z: number };
+} {
   const triCount = Math.floor(rawPositions.length / 9);
   const centered = new Float32Array(triCount * 9);
   let signedVolumeMm3 = 0;
@@ -119,12 +128,12 @@ function buildComponentGeometry(
     centered[base + 8] = -cyp;
   }
 
+  const cDimX = Math.max(0.1, cMaxX - cMinX);
+  const cDimY = Math.max(0.1, cMaxY - cMinY);
+  const cDimZ = Math.max(0.1, cMaxZ - cMinZ);
+
   let volCm3 = Math.abs(signedVolumeMm3) / 1000;
-  const bboxVolCm3 =
-    (Math.max(0.1, cMaxX - cMinX) *
-      Math.max(0.1, cMaxY - cMinY) *
-      Math.max(0.1, cMaxZ - cMinZ)) /
-    1000;
+  const bboxVolCm3 = (cDimX * cDimY * cDimZ) / 1000;
   if (!Number.isFinite(volCm3) || volCm3 < bboxVolCm3 * 0.005) {
     volCm3 = Math.max(0.1, bboxVolCm3 * 0.25);
   }
@@ -138,6 +147,11 @@ function buildComponentGeometry(
   return {
     geometry,
     volumeCm3: Math.round(volCm3 * 100) / 100,
+    dimensionsMm: {
+      x: Math.round(cDimX * 10) / 10,
+      y: Math.round(cDimY * 10) / 10,
+      z: Math.round(cDimZ * 10) / 10,
+    },
   };
 }
 
@@ -256,9 +270,10 @@ function finalizeGeometry(
       const built = buildComponentGeometry(raw.positions, cx, cy, minZ);
       return {
         id: raw.id || `comp-${idx + 1}`,
-        name: raw.name || `Part ${idx + 1}`,
+        name: raw.name || `Object ${idx + 1}`,
         geometry: built.geometry,
         volumeCm3: built.volumeCm3,
+        dimensionsMm: built.dimensionsMm,
       };
     });
   }
@@ -281,14 +296,16 @@ function finalizeGeometry(
 
 /**
  * Fast O(N) Union-Find connected-shell splitter for multi-body STL / OBJ / 3MF meshes.
- * Detects disconnected islands (e.g., box + lid exported in one .stl) and returns them as separate components.
+ * Uses 1-micron (0.001 mm) BigInt spatial hashing so nearby separate parts never fuse,
+ * supports up to 800,000 triangles, and preserves small closed objects (e.g. 12-tri cubes)
+ * alongside high-poly sculpted bodies.
  */
 function splitConnectedShells(
   positions: Float32Array,
   prefix = 'Object'
 ): RawComponentMesh[] {
   const triCount = Math.floor(positions.length / 9);
-  if (triCount < 2 || triCount > 250000) return [];
+  if (triCount < 2 || triCount > 800000) return [];
 
   const parent = new Int32Array(triCount);
   for (let i = 0; i < triCount; i++) parent[i] = i;
@@ -306,16 +323,22 @@ function splitConnectedShells(
     if (ra !== rb) parent[rb] = ra;
   };
 
-  // Spatial vertex key quantized to 0.02 mm to bridge minor float precision noise
-  const vertToTri = new Map<string, number>();
+  // 1-micron quantization packed into 63-bit BigInt (supports coordinates within +/-2000 mm)
+  const OFFSET = 2097152;
+  const clampQ = (v: number) => {
+    const q = Math.round(v * 1000) + OFFSET;
+    return q < 0 ? 0 : q > 4194303 ? 4194303 : q;
+  };
+
+  const vertToTri = new Map<bigint, number>();
   for (let t = 0; t < triCount; t++) {
     const base = t * 9;
     for (let v = 0; v < 3; v++) {
       const idx = base + v * 3;
-      const qx = Math.round(positions[idx] * 50);
-      const qy = Math.round(positions[idx + 1] * 50);
-      const qz = Math.round(positions[idx + 2] * 50);
-      const key = `${qx},${qy},${qz}`;
+      const qx = clampQ(positions[idx]);
+      const qy = clampQ(positions[idx + 1]);
+      const qz = clampQ(positions[idx + 2]);
+      const key = (BigInt(qx) << 42n) | (BigInt(qy) << 21n) | BigInt(qz);
       const prevTri = vertToTri.get(key);
       if (prevTri === undefined) {
         vertToTri.set(key, t);
@@ -338,12 +361,11 @@ function splitConnectedShells(
 
   if (buckets.size <= 1) return [];
 
-  // Sort shells largest-first and fold tiny noise fragments into largest shell
+  // Keep every valid closed shell (>= 4 triangles), up to 32 objects; fold tiny dust (<4 tris) into largest
   const sorted = Array.from(buckets.values()).sort((a, b) => b.length - a.length);
-  const minSignificantTris = Math.max(4, Math.floor(triCount * 0.002));
   const major: number[][] = [];
   for (const tris of sorted) {
-    if (major.length === 0 || (tris.length >= minSignificantTris && major.length < 20)) {
+    if (major.length === 0 || (tris.length >= 4 && major.length < 32)) {
       major.push([...tris]);
     } else {
       major[0].push(...tris);
@@ -373,12 +395,16 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
   const view = new DataView(buffer);
   const byteLength = buffer.byteLength;
 
-  // Check if binary STL: 80-byte header + 4-byte count + 50 bytes per triangle
+  // Check if binary STL: 80-byte header + 4-byte count + 50 bytes per triangle (allow minor trailing padding)
   let isBinary = false;
   if (byteLength >= 84) {
     const faceCount = view.getUint32(80, true);
     const expectedSize = 84 + faceCount * 50;
-    if (expectedSize === byteLength && faceCount > 0) {
+    if (
+      faceCount > 0 &&
+      expectedSize <= byteLength &&
+      byteLength - expectedSize <= 16
+    ) {
       isBinary = true;
     }
   }
@@ -386,6 +412,7 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
   if (isBinary) {
     const faceCount = view.getUint32(80, true);
     const positions = new Float32Array(faceCount * 9);
+    const attrGroups = new Map<number, number[]>();
     let offset = 84;
     for (let i = 0; i < faceCount; i++) {
       // Skip 12-byte normal
@@ -397,11 +424,62 @@ function parseStlBuffer(buffer: ArrayBuffer, fileName: string): ParsedModel {
         positions[base + v * 3 + 2] = view.getFloat32(offset + 8, true);
         offset += 12;
       }
-      // Skip 2-byte attribute count
+      // Read 2-byte attribute count (some CAD/Magics/VisCAM STLs encode per-part colors here)
+      const attr = view.getUint16(offset, true);
       offset += 2;
+      if (attr !== 0) {
+        let arr = attrGroups.get(attr);
+        if (!arr) {
+          arr = [];
+          attrGroups.set(attr, arr);
+        }
+        arr.push(i);
+      }
     }
-    const shells = splitConnectedShells(positions, 'Object');
-    return finalizeGeometry(positions, fileName, 'STL', shells);
+
+    let components = splitConnectedShells(positions, 'Object');
+
+    // Fallback: if single connected mesh has VisCAM/Magics color-coded triangle attributes, split by color group
+    if (components.length <= 1 && attrGroups.size >= 2 && attrGroups.size <= 16) {
+      const validGroups = Array.from(attrGroups.entries())
+        .filter(([, tris]) => tris.length >= 4)
+        .sort((a, b) => b[1].length - a[1].length);
+      if (validGroups.length >= 2) {
+        const assigned = new Uint8Array(faceCount);
+        components = validGroups.map(([, tris], idx) => {
+          const coords: number[] = new Array(tris.length * 9);
+          for (let k = 0; k < tris.length; k++) {
+            const triIdx = tris[k];
+            assigned[triIdx] = 1;
+            const src = triIdx * 9;
+            const dst = k * 9;
+            for (let m = 0; m < 9; m++) coords[dst + m] = positions[src + m];
+          }
+          return {
+            id: `stl-color-${idx + 1}`,
+            name: `Object ${idx + 1}`,
+            positions: coords,
+          };
+        });
+        // Include any uncolored triangles (attr === 0) as an additional object if significant
+        const restCoords: number[] = [];
+        for (let t = 0; t < faceCount; t++) {
+          if (!assigned[t]) {
+            const src = t * 9;
+            for (let m = 0; m < 9; m++) restCoords.push(positions[src + m]);
+          }
+        }
+        if (restCoords.length >= 36) {
+          components.push({
+            id: `stl-color-${components.length + 1}`,
+            name: `Object ${components.length + 1}`,
+            positions: restCoords,
+          });
+        }
+      }
+    }
+
+    return finalizeGeometry(positions, fileName, 'STL', components);
   }
 
   // ASCII STL fallback (also supports multi-solid ASCII STL blocks)
