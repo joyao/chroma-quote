@@ -738,6 +738,18 @@ export function calculateServerQuote(
   }
 
   // Compute per-plate flush grams, prime tower split, and flush-weighted swap duration
+  const hasMeshGeometry = req.volumeCm3 > 0 && req.surfaceAreaCm2 > 0;
+  const meshModelGramsOneCopy = hasMeshGeometry ? singlePartPlasticCm3 * avgDensity : 0;
+
+  // Prefer exact prime tower mass from plate_*.gcode when available on an unconsolidated sliced .3mf
+  const effectivePrimeTowerGramsPerPlate =
+    useDirectMetrics &&
+    !isConsolidatedMerge &&
+    direct!.slicerPrimeTowerGrams &&
+    direct!.slicerPrimeTowerGrams > 0
+      ? direct!.slicerPrimeTowerGrams / originalPlates
+      : primeTowerGramsPerPlate;
+
   const rawPurgePerPlateById = new Map<string, number>();
   const swapInCountById = new Map<string, number>();
   let rawSwapSecondsPerPlate = 0;
@@ -753,8 +765,8 @@ export function calculateServerQuote(
     // Mechanical swap cycle (~65%) + color-dependent nozzle flush time (~35% × factor)
     rawSwapSecondsPerPlate += pricing.amsSwapSeconds * (0.65 + 0.35 * factor) * tr.count;
   }
-  if (needsPrimeTower && primeTowerGramsPerPlate > 0) {
-    const towerShare = primeTowerGramsPerPlate / activeColors.length;
+  if (needsPrimeTower && effectivePrimeTowerGramsPerPlate > 0) {
+    const towerShare = effectivePrimeTowerGramsPerPlate / activeColors.length;
     for (const id of activeIds) {
       rawPurgePerPlateById.set(id, (rawPurgePerPlateById.get(id) || 0) + towerShare);
     }
@@ -772,16 +784,41 @@ export function calculateServerQuote(
   const slicerGramsTotal = slicerPerFilament.reduce((s, g) => s + g.grams, 0) || 1;
   const singleJobDirectGrams = useDirectMetrics ? Math.max(0.5, direct!.weightGrams) : 0;
 
-  // MakerWorld direct weight already includes 1-job purge → carve out from ONE job (capped at 75%),
+  // Cross-check embedded 1-job purge against:
+  //  1) exact plate_*.gcode flush + prime tower grams (when present)
+  //  2) 3D mesh physical plastic weight (excess weight in a multicolor .3mf is flush + tower)
+  const rawPurgePerPlateSum = Array.from(rawPurgePerPlateById.values()).reduce((s, g) => s + g, 0);
+  const rawPurgeOneJob = rawPurgePerPlateSum * originalPlates;
+  const gcodeOneJobPurge =
+    useDirectMetrics && !isConsolidatedMerge
+      ? (direct!.slicerFlushGrams || 0) + (direct!.slicerPrimeTowerGrams || 0)
+      : 0;
+  const meshImpliedOneJobPurge =
+    useDirectMetrics && !isConsolidatedMerge && isMulticolor && hasMeshGeometry
+      ? Math.max(0, singleJobDirectGrams - meshModelGramsOneCopy * 1.2)
+      : 0;
+
+  // Scale factor to align per-color purge shares with exact gcode / mesh-implied purge total
+  let slicerPurgeScale = 1;
+  if (slicerExactCarveOut && rawPurgeOneJob > 0) {
+    const targetOneJobPurge =
+      gcodeOneJobPurge > 0
+        ? Math.min(singleJobDirectGrams * 0.9, gcodeOneJobPurge)
+        : Math.min(singleJobDirectGrams * 0.88, Math.max(rawPurgeOneJob, meshImpliedOneJobPurge));
+    slicerPurgeScale = targetOneJobPurge / rawPurgeOneJob;
+  }
+
+  // MakerWorld direct weight already includes 1-job purge → carve out from ONE job,
   // then scale net model weight × quantity and purge × batchPlates.
   let mwPurgeScale = 1;
   let mwSingleCopyModelGrams = singleJobDirectGrams;
   if (useDirectMetrics && !useSlicerExact) {
-    const rawPurgeOneJob =
-      Array.from(rawPurgePerPlateById.values()).reduce((s, g) => s + g, 0) * originalPlates;
-    const cap = singleJobDirectGrams * 0.75;
-    if (rawPurgeOneJob > cap && rawPurgeOneJob > 0) {
-      mwPurgeScale = cap / rawPurgeOneJob;
+    const targetOneJobPurge = Math.min(
+      singleJobDirectGrams * 0.88,
+      Math.max(rawPurgeOneJob, meshImpliedOneJobPurge)
+    );
+    if (rawPurgeOneJob > 0) {
+      mwPurgeScale = targetOneJobPurge / rawPurgeOneJob;
     }
     const carvedPurgeOneJob = rawPurgeOneJob * mwPurgeScale;
     mwSingleCopyModelGrams = Math.max(0, singleJobDirectGrams - carvedPurgeOneJob);
@@ -804,9 +841,13 @@ export function calculateServerQuote(
       const slotOneCopyGrams = (sharePercent / slicerGramsTotal) * singleJobDirectGrams;
       if (slicerExactCarveOut) {
         // Carve out embedded 1-plate flush + prime tower so only net model grams multiply by quantity
+        const estPurgePerPlate =
+          rawPurgeOneJob > 0
+            ? (rawPurgePerPlateById.get(filament.id) || 0) * slicerPurgeScale
+            : (Math.max(gcodeOneJobPurge, meshImpliedOneJobPurge) * share) / originalPlates;
         const embeddedPerPlate = Math.min(
-          (slotOneCopyGrams * 0.75) / originalPlates,
-          rawPurgePerPlateById.get(filament.id) || 0
+          (slotOneCopyGrams * 0.9) / originalPlates,
+          estPurgePerPlate
         );
         const netModelOneCopy = Math.max(0, slotOneCopyGrams - embeddedPerPlate * originalPlates);
         modelGrams = netModelOneCopy * quantity;
@@ -931,15 +972,26 @@ export function calculateServerQuote(
 
   // Print time estimation
   const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
+  const supportTimeFactor =
+    req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
   const effectiveFlowMm3PerSec = Math.max(
     1.5,
     pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
   );
   // Prime tower extrusion time (per plate)
   const primeTowerSecondsPerPlate =
-    primeTowerGramsPerPlate > 0
-      ? ((primeTowerGramsPerPlate / avgDensity) * 1000) / effectiveFlowMm3PerSec
+    effectivePrimeTowerGramsPerPlate > 0
+      ? ((effectivePrimeTowerGramsPerPlate / avgDensity) * 1000) / effectiveFlowMm3PerSec
       : 0;
+  // Physical 3D mesh extrusion time for 1 copy (used for mesh mode and direct-metrics cross-check)
+  const meshExtrusionOneCopySeconds = hasMeshGeometry
+    ? ((singlePartPlasticCm3 * 1000) / effectiveFlowMm3PerSec) * supportTimeFactor
+    : 0;
+  const meshExtrusionOneCopyHours = meshExtrusionOneCopySeconds / 3600;
+  // Bambu PLA minimum layer cooling floor (~6 s/layer): shared across all copies on the same plate
+  const totalLayersForCooling =
+    scaledDimensionsMm.z > 0 ? Math.max(1, Math.ceil(scaledDimensionsMm.z / layerHeight)) : 0;
+  const minCoolingFloorSecondsPerPlate = totalLayersForCooling * 6;
 
   let estimatedPrintHours: number;
   if (useDirectMetrics) {
@@ -963,13 +1015,17 @@ export function calculateServerQuote(
         )
       );
     } else if (isMulticolor && savedPurgePlates > 0) {
-      // Same-plate multiple copies: split out per-plate swap & prime-tower time from pureJobHours
-      // so only model extrusion multiplies by quantity while swaps/tower scale by batchPlates.
-      const embeddedPerPlateHours =
-        (rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) / 3600;
+      // Same-plate multiple copies: split per-plate swap + prime-tower time from pureJobHours
+      // using BOTH the swap/tower model AND a 3D mesh physics cross-check (so painted .3mf files
+      // without embedded .gcode never multiply hours of AMS swaps by quantity).
+      const swapBasedOneJobHours =
+        ((rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) * originalPlates) / 3600;
+      const meshImpliedOneJobHours = hasMeshGeometry
+        ? Math.max(0, pureJobHours - meshExtrusionOneCopyHours * 1.35)
+        : 0;
       const embeddedOneJobHours = Math.min(
-        pureJobHours * 0.85,
-        embeddedPerPlateHours * originalPlates
+        pureJobHours * 0.94,
+        Math.max(swapBasedOneJobHours, meshImpliedOneJobHours)
       );
       const pureExtrusionOneCopyHours = Math.max(0.03, pureJobHours - embeddedOneJobHours);
       const perPlateSwapAndTowerHours = embeddedOneJobHours / originalPlates;
@@ -981,6 +1037,33 @@ export function calculateServerQuote(
             batchPlates * overheadHours
         )
       );
+    } else if (!isMulticolor && savedPurgePlates > 0 && hasMeshGeometry) {
+      // Single-color same-plate batch: if 1 copy was slowed down by minimum-layer cooling time,
+      // batching copies on 1 plate removes that per-copy cooling wait!
+      const minCoolingHours = minCoolingFloorSecondsPerPlate / 3600;
+      const coolingWaitOneCopy =
+        minCoolingHours > meshExtrusionOneCopyHours * 1.1 &&
+        pureJobHours > meshExtrusionOneCopyHours * 1.25
+          ? Math.min(
+              pureJobHours - meshExtrusionOneCopyHours,
+              minCoolingHours - meshExtrusionOneCopyHours
+            )
+          : 0;
+      const realExtrusionOneCopy = Math.max(0.03, pureJobHours - coolingWaitOneCopy);
+      // Sum extrusion per plate respecting the per-plate cooling floor
+      let totalExtrusionHours = 0;
+      let remaining = quantity;
+      for (let p = 0; p < batchPlates; p++) {
+        const copiesHere = Math.min(copiesPerPlate, remaining);
+        remaining -= copiesHere;
+        totalExtrusionHours += Math.max(
+          realExtrusionOneCopy * copiesHere * controlTimeMultiplier,
+          minCoolingHours
+        );
+      }
+      estimatedPrintHours = roundTwoDecimals(
+        Math.max(0.1, totalExtrusionHours + batchPlates * overheadHours)
+      );
     } else {
       estimatedPrintHours = roundTwoDecimals(
         Math.max(
@@ -990,13 +1073,19 @@ export function calculateServerQuote(
       );
     }
   } else {
-    const supportTimeFactor =
-      req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
-    const totalExtrudedMm3 = singlePartPlasticCm3 * 1000 * quantity;
-    const extrusionSeconds =
-      (totalExtrudedMm3 / effectiveFlowMm3PerSec) *
-      supportTimeFactor *
-      controlTimeMultiplier;
+    // Mesh mode: apply per-plate cooling floor so tiny tall parts don't multiply cooling wait by quantity
+    let extrusionSeconds = 0;
+    let remaining = quantity;
+    const singleCopySeconds = meshExtrusionOneCopySeconds * controlTimeMultiplier;
+    for (let p = 0; p < batchPlates; p++) {
+      const copiesHere = Math.min(copiesPerPlate, remaining);
+      remaining -= copiesHere;
+      const plateExtrusion = singleCopySeconds * copiesHere;
+      extrusionSeconds +=
+        !isMulticolor && minCoolingFloorSecondsPerPlate > 0
+          ? Math.max(plateExtrusion, minCoolingFloorSecondsPerPlate)
+          : plateExtrusion;
+    }
     const swapSecondsTotal = rawSwapSecondsPerPlate * batchPlates;
     const primeTowerSecondsTotal = primeTowerSecondsPerPlate * batchPlates;
     const heatupSecondsTotal = pricing.heatupMinutes * 60 * batchPlates;
@@ -1141,7 +1230,7 @@ export function calculateServerQuote(
     totalSwaps: baselineSwapsPerPlate * batchPlates,
     primeTowerUsed: needsPrimeTower,
     primeTowerGrams: needsPrimeTower
-      ? roundOneDecimal(primeTowerGramsPerPlate * batchPlates)
+      ? roundOneDecimal(effectivePrimeTowerGramsPerPlate * batchPlates)
       : 0,
     ...(primeTowerFootprintMm ? { primeTowerFootprintMm } : {}),
     platePackingMode: printSequence,

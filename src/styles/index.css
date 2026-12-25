@@ -54,6 +54,8 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.55;
+  line-break: strict;
+  overflow-wrap: break-word;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -289,7 +291,8 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
   margin: 0 0 12px;
   font-family: var(--font-display);
   font-size: 14px;
@@ -301,7 +304,12 @@ textarea {
 .section-heading-left {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  min-width: 0;
+}
+
+.section-heading-left svg {
+  flex-shrink: 0;
 }
 
 /* Quote Split Layout */
@@ -2204,4 +2212,93 @@ textarea {
 .breakdown-table td.core-waived {
   text-decoration: line-through;
   color: var(--ink-muted);
+}
+
+/* ---------- Mobile CJK anti-wrap polish ---------- */
+.source-mode-btn {
+  white-space: nowrap;
+}
+
+.source-mode-btn svg,
+.btn svg {
+  flex-shrink: 0;
+}
+
+.segmented-btn {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.btn-sm {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.badge,
+.fee-waived-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.addon-left {
+  flex: 1;
+  min-width: 0;
+}
+
+.addon-desc {
+  text-wrap: pretty;
+}
+
+.quote-kpi-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: #a1a1aa;
+  white-space: nowrap;
+}
+
+.split-actions-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.split-actions-row .btn {
+  flex: 1 1 auto;
+}
+
+@media (max-width: 768px) {
+  .source-mode-btn {
+    padding: 8px 6px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+
+  .segmented-btn {
+    padding: 6px 4px;
+    font-size: 11.5px;
+  }
+
+  .split-actions-row {
+    flex-direction: column;
+  }
+
+  .split-actions-row .btn {
+    width: 100%;
+    white-space: normal;
+  }
+
+  .section-heading {
+    font-size: 13.5px;
+  }
+
+  .addon-item {
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .addon-desc {
+    font-size: 11px;
+    line-height: 1.45;
+  }
 }

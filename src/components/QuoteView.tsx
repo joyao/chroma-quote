@@ -215,12 +215,15 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       }
     }
     if (slots.size === 0 && project.length > 0) {
-      // Not sliced: only slots actually referenced by objects/parts (or slot 1)
+      // Not sliced: only slots actually referenced by objects/parts/paint (or slot 1)
       const referenced = new Set<number>(
         (model.components || [])
           .map((c) => c.defaultSlotIndex)
           .filter((v): v is number => v !== undefined)
       );
+      for (const s of model.paintedSwaps?.activeSlots || []) {
+        referenced.add(s);
+      }
       if (referenced.size === 0) referenced.add(0);
       for (const p of project) {
         if (referenced.has(p.slotIndex)) {
@@ -282,7 +285,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }
   };
 
-  // Use the .3mf's own filament colors as the default colors when a file is loaded
+  // Use the .3mf's own filament colors & print settings as defaults when a file is loaded
   useEffect(() => {
     if (!model || !slotFilamentInfo) return;
     const meta = model.slicerMetadata;
@@ -290,6 +293,19 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     if (lastMatched3mfRef.current === signature) return;
     lastMatched3mfRef.current = signature;
     if (meta) setUseExact3mfData(true);
+    const ps = model.projectPrintSettings;
+    if (ps) {
+      if (ps.layerHeightMm) {
+        const allowed = [0.12, 0.16, 0.2, 0.28];
+        const closest = allowed.reduce((a, b) =>
+          Math.abs(b - ps.layerHeightMm!) < Math.abs(a - ps.layerHeightMm!) ? b : a
+        );
+        setLayerHeightMm(closest);
+      }
+      if (ps.infillPercent !== undefined) setInfillPercent(ps.infillPercent);
+      if (ps.wallLoops !== undefined) setWallLoops(Math.max(1, Math.min(8, ps.wallLoops)));
+      if (ps.supports !== undefined) setSupports(ps.supports ? 'light' : 'none');
+    }
     applyFileSlotColors();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.fileName, slotMapKey]);
@@ -727,6 +743,50 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           }));
         };
 
+        const resolveSlotToFilamentId = (slotIdx: number, fallbackIdx = 0): string | undefined => {
+          if (isComponentColorMode && model?.components && model.components.length > 1) {
+            const comp = model.components.find((c) => c.defaultSlotIndex === slotIdx);
+            if (comp) {
+              const cid = resolvedComponentFilaments[comp.id]?.id;
+              if (cid) return cid;
+            }
+          }
+          if (slotFilamentInfo) {
+            const fileFid = slotFilamentInfo.map[slotIdx];
+            const distinctFileIds: string[] = [];
+            for (const [i] of slotFilamentInfo.slots) {
+              const f = slotFilamentInfo.map[i];
+              if (f && !distinctFileIds.includes(f)) distinctFileIds.push(f);
+            }
+            if (fileFid && colors.some((c) => c.filamentId === fileFid)) return fileFid;
+            if (fileFid) {
+              const mapped = colors[distinctFileIds.indexOf(fileFid)]?.filamentId;
+              if (mapped) return mapped;
+            }
+          }
+          return colors[fallbackIdx]?.filamentId || colors[0]?.filamentId;
+        };
+
+        const mapSlotTransitions = (
+          slotTrs: Array<{ fromSlot: number; toSlot: number; count: number }> | undefined
+        ) => {
+          if (!slotTrs || slotTrs.length === 0) return undefined;
+          const acc = new Map<string, number>();
+          for (const tr of slotTrs) {
+            const fromId = resolveSlotToFilamentId(tr.fromSlot, tr.fromSlot);
+            const toId = resolveSlotToFilamentId(tr.toSlot, tr.toSlot);
+            if (!fromId || !toId || fromId === toId) continue;
+            const key = `${fromId}\u0000${toId}`;
+            acc.set(key, (acc.get(key) || 0) + tr.count);
+          }
+          const out: Array<{ fromFilamentId: string; toFilamentId: string; count: number }> = [];
+          for (const [key, count] of acc.entries()) {
+            const [fromFilamentId, toFilamentId] = key.split('\u0000');
+            out.push({ fromFilamentId, toFilamentId, count });
+          }
+          return out.length > 0 ? out : undefined;
+        };
+
         const directMetrics = usingMakerWorldSpecs
           ? {
               weightGrams: mwWeightGrams,
@@ -753,21 +813,56 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   : plateConsolidation?.originalPlates === 1
                   ? plateConsolidation.footprintMm
                   : undefined,
+              ...(model.slicerMetadata.gcodeFlushGrams
+                ? { slicerFlushGrams: model.slicerMetadata.gcodeFlushGrams }
+                : {}),
+              ...(model.slicerMetadata.gcodePrimeTowerGrams
+                ? { slicerPrimeTowerGrams: model.slicerMetadata.gcodePrimeTowerGrams }
+                : {}),
+              ...(model.slicerMetadata.gcodeSwapCount || model.paintedSwaps?.totalSwaps
+                ? {
+                    slicerSwapCount:
+                      model.slicerMetadata.gcodeSwapCount || model.paintedSwaps?.totalSwaps,
+                  }
+                : {}),
             }
           : undefined;
+
+        const gcodeMappedTransitions =
+          using3mfSlicerSpecs && !consolidationActive
+            ? mapSlotTransitions(model?.slicerMetadata?.gcodeTransitions)
+            : undefined;
+        const paintedMappedTransitions = mapSlotTransitions(model?.paintedSwaps?.transitions);
+        const resolvedTransitions =
+          gcodeMappedTransitions ||
+          (partLayerSwapInfo && partLayerSwapInfo.transitions.length > 0
+            ? partLayerSwapInfo.transitions
+            : undefined) ||
+          paintedMappedTransitions;
 
         const computedSwaps =
           effectiveFilamentsForQuote.length <= 1
             ? 0
+            : gcodeMappedTransitions && model?.slicerMetadata?.gcodeSwapCount
+            ? model.slicerMetadata.gcodeSwapCount
             : multicolorMode === 'layer'
             ? effectiveFilamentsForQuote.length - 1
             : multicolorMode === 'component' && partLayerSwapInfo
             ? partLayerSwapInfo.totalSwaps
+            : model?.paintedSwaps?.totalSwaps && multicolorMode === 'component'
+            ? model.paintedSwaps.totalSwaps
             : colorChanges;
 
-        const sendTransitions = Boolean(
-          partLayerSwapInfo && partLayerSwapInfo.transitions.length > 0
-        );
+        const resolvedPrimeTowerHeightMm =
+          (using3mfSlicerSpecs && !consolidationActive
+            ? model?.slicerMetadata?.gcodeLastSwapHeightMm
+            : undefined) ||
+          (partLayerSwapInfo && partLayerSwapInfo.lastSwapHeightMm > 0
+            ? partLayerSwapInfo.lastSwapHeightMm
+            : undefined) ||
+          (model?.paintedSwaps && model.paintedSwaps.lastSwapHeightMm > 0
+            ? model.paintedSwaps.lastSwapHeightMm * (scalePercent / 100)
+            : undefined);
 
         const printSequence: 'by_layer' | 'by_object' =
           isSeparateObjects && printByObjectSequential ? 'by_object' : 'by_layer';
@@ -803,11 +898,11 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           })),
           colorChanges: computedSwaps,
           printSequence,
-          ...(partLayerSwapInfo && partLayerSwapInfo.lastSwapHeightMm > 0
-            ? { primeTowerHeightMm: partLayerSwapInfo.lastSwapHeightMm }
+          ...(resolvedPrimeTowerHeightMm && resolvedPrimeTowerHeightMm > 0
+            ? { primeTowerHeightMm: resolvedPrimeTowerHeightMm }
             : {}),
           ...(objectFootprintsMm ? { objectFootprintsMm } : {}),
-          ...(sendTransitions ? { swapTransitions: partLayerSwapInfo!.transitions } : {}),
+          ...(resolvedTransitions ? { swapTransitions: resolvedTransitions } : {}),
           selectedExtraFeeIds,
           selectedControls: effectiveSelectedControls,
           ...(directMetrics ? { directMetrics } : {}),
@@ -1850,13 +1945,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                       </span>
                     </div>
 
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <div className="split-actions-row">
                       {hierarchy !== 'parts' && (
                         <button
                           type="button"
                           id="btn-split-to-parts"
                           className="btn btn-secondary btn-sm"
-                          style={{ flex: 1 }}
                           onClick={onSplitToParts}
                         >
                           <span>{t.splitToPartsBtn}</span>
@@ -1867,7 +1961,6 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                           type="button"
                           id="btn-split-to-objects"
                           className="btn btn-primary btn-sm"
-                          style={{ flex: 1 }}
                           onClick={onSplitToObjects}
                         >
                           <span>{t.splitToObjectsBtn}</span>
@@ -2616,14 +2709,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 <div className="quote-kpi-row">
                   <div className="quote-kpi">
                     <span className="quote-kpi-label">{t.estWeight}</span>
-                    <span className="quote-kpi-value">
-                      {quote.estimatedWeightGrams} g
-                      {quote.purgeWeightGrams > 0 && (
-                        <span style={{ fontSize: 11, fontWeight: 400, color: '#a1a1aa', marginLeft: 6 }}>
-                          ({t.purgeIncluded} {quote.purgeWeightGrams}g)
-                        </span>
-                      )}
-                    </span>
+                    <span className="quote-kpi-value">{quote.estimatedWeightGrams} g</span>
+                    {quote.purgeWeightGrams > 0 && (
+                      <span className="quote-kpi-sub mono">
+                        {t.purgeIncluded} {quote.purgeWeightGrams}g
+                      </span>
+                    )}
                   </div>
                   <div className="quote-kpi">
                     <span className="quote-kpi-label">{t.estTime}</span>

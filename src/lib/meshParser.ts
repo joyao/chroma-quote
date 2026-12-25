@@ -12,6 +12,12 @@ export interface Slicer3mfFilament {
   usedGrams: number;
 }
 
+export interface SlotSwapTransition {
+  fromSlot: number;
+  toSlot: number;
+  count: number;
+}
+
 export interface Slicer3mfMetadata {
   source: 'bambu-3mf';
   totalWeightGrams: number;
@@ -20,6 +26,30 @@ export interface Slicer3mfMetadata {
   filaments: Slicer3mfFilament[];
   /** Print sequence saved in Bambu Studio project settings (default: by layer) */
   printSequence?: 'by_layer' | 'by_object';
+  /** Exact filament swap count parsed from Metadata/plate_*.gcode */
+  gcodeSwapCount?: number;
+  /** Exact fromSlot→toSlot transitions parsed from Metadata/plate_*.gcode */
+  gcodeTransitions?: SlotSwapTransition[];
+  /** Exact flush extrusion grams parsed from ; FLUSH_START .. ; FLUSH_END in plate_*.gcode */
+  gcodeFlushGrams?: number;
+  /** Exact prime tower extrusion grams parsed from plate_*.gcode */
+  gcodePrimeTowerGrams?: number;
+  /** Exact Z height (mm) of the last tool change in plate_*.gcode */
+  gcodeLastSwapHeightMm?: number;
+}
+
+export interface Painted3mfSwapSummary {
+  totalSwaps: number;
+  lastSwapHeightMm: number;
+  activeSlots: number[];
+  transitions: SlotSwapTransition[];
+}
+
+export interface ProjectPrintSettings {
+  layerHeightMm?: number;
+  infillPercent?: number;
+  wallLoops?: number;
+  supports?: boolean;
 }
 
 export interface ZipPartOption {
@@ -75,6 +105,10 @@ export interface ParsedModel {
   slicerMetadata?: Slicer3mfMetadata;
   /** Per-AMS-slot filament colors saved in a Bambu Studio project (Metadata/project_settings.config) */
   projectFilaments?: ProjectFilamentSlot[];
+  /** Layer-by-layer swap summary decoded from Bambu Studio triangle paint_color attributes */
+  paintedSwaps?: Painted3mfSwapSummary;
+  /** Slicer print settings read from Metadata/project_settings.config */
+  projectPrintSettings?: ProjectPrintSettings;
   zipContext?: ZipArchiveContext;
 }
 
@@ -857,6 +891,191 @@ async function extractBambuModelSettings(
   return { names, extruders };
 }
 
+// Bambu Studio triangle paint_color encoding (index = 0-based AMS slot)
+const BAMBU_PAINT_CODES: Array<[string, number]> = [
+  ['FC', 15], ['EC', 14], ['DC', 13], ['CC', 12],
+  ['BC', 11], ['AC', 10], ['9C', 9], ['8C', 8],
+  ['5C', 7], ['4C', 6], ['3C', 5], ['2C', 4],
+  ['1C', 3], ['0C', 2], ['8', 1], ['4', 0],
+];
+
+function decodeBambuPaintSlots(raw: string): number[] {
+  let s = raw.trim().toUpperCase();
+  const slots: number[] = [];
+  for (const [code, slotIdx] of BAMBU_PAINT_CODES) {
+    if (s.includes(code)) {
+      s = s.split(code).join('');
+      slots.push(slotIdx);
+    }
+  }
+  return slots;
+}
+
+interface GcodePlateStats {
+  swapCount: number;
+  transitions: SlotSwapTransition[];
+  flushGrams: number;
+  primeTowerGrams: number;
+  lastSwapHeightMm: number;
+}
+
+/**
+ * Fast single-pass scanner for Bambu Studio / OrcaSlicer `Metadata/plate_*.gcode` inside sliced .3mf files.
+ * Extracts real filament changes (`T0..T15` / `M620 S<n>A`), flush grams (`; FLUSH_START`..`; FLUSH_END`),
+ * prime tower grams (`; FEATURE: Prime tower` / `; TYPE:Prime tower`), and last swap height.
+ */
+async function extractBambuGcodeStats(
+  zip: JSZip,
+  avgDensityGPerCm3 = 1.24
+): Promise<GcodePlateStats | undefined> {
+  const gcodePaths = Object.keys(zip.files)
+    .filter((f) => /^metadata\/plate_\d+\.gcode$/i.test(f))
+    .sort();
+  if (gcodePaths.length === 0) return undefined;
+
+  const gramsPerMm = (avgDensityGPerCm3 * Math.PI * 0.875 * 0.875) / 1000;
+  let totalSwaps = 0;
+  let totalFlushMm = 0;
+  let totalTowerMm = 0;
+  let maxLastSwapZ = 0;
+  const pairCounts = new Map<string, number>();
+
+  for (const gPath of gcodePaths) {
+    let text: string;
+    try {
+      text = await zip.files[gPath].async('text');
+    } catch {
+      continue;
+    }
+    // Guard against enormous G-code files (> 60 MB) stalling mobile browsers
+    if (text.length > 60_000_000) continue;
+
+    let currentSlot: number | null = null;
+    let currentZ = 0;
+    let inFlush = false;
+    let inPrimeTower = false;
+    let relativeE = true; // Bambu Studio uses M83 relative extrusion
+    let lastAbsE = 0;
+
+    let pos = 0;
+    const len = text.length;
+    while (pos < len) {
+      let end = text.indexOf('\n', pos);
+      if (end === -1) end = len;
+      const line = text.slice(pos, end).trim();
+      pos = end + 1;
+      if (!line) continue;
+
+      const c0 = line.charCodeAt(0);
+      if (c0 === 59 /* ';' */) {
+        if (line.startsWith('; FLUSH_START')) {
+          inFlush = true;
+        } else if (line.startsWith('; FLUSH_END')) {
+          inFlush = false;
+        } else if (line.startsWith('; FEATURE:') || line.startsWith('; TYPE:')) {
+          inPrimeTower = /prime\s*tower|wipe\s*tower/i.test(line);
+        } else if (line.startsWith('; Z_HEIGHT:')) {
+          const z = parseFloat(line.slice(11));
+          if (Number.isFinite(z) && z >= 0) currentZ = z;
+        }
+        continue;
+      }
+
+      // Tool change: T0..T15 (ignore T255 / T1000 / T1100 firmware markers)
+      if (c0 === 84 /* 'T' */) {
+        const m = /^T(\d+)(?:\s|$|;)/.exec(line);
+        if (m) {
+          const nextSlot = parseInt(m[1], 10);
+          if (nextSlot >= 0 && nextSlot < 16) {
+            if (currentSlot !== null && nextSlot !== currentSlot) {
+              totalSwaps++;
+              if (currentZ > maxLastSwapZ) maxLastSwapZ = currentZ;
+              const key = `${currentSlot}>${nextSlot}`;
+              pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+            }
+            currentSlot = nextSlot;
+          }
+        }
+        continue;
+      }
+
+      if (c0 === 77 /* 'M' */) {
+        if (line.startsWith('M83')) {
+          relativeE = true;
+        } else if (line.startsWith('M82')) {
+          relativeE = false;
+        } else if (line.startsWith('M620 S')) {
+          const m = /^M620\s+S(\d+)A?\b/.exec(line);
+          if (m) {
+            const nextSlot = parseInt(m[1], 10);
+            if (nextSlot >= 0 && nextSlot < 16) {
+              if (currentSlot !== null && nextSlot !== currentSlot) {
+                totalSwaps++;
+                if (currentZ > maxLastSwapZ) maxLastSwapZ = currentZ;
+                const key = `${currentSlot}>${nextSlot}`;
+                pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+              }
+              currentSlot = nextSlot;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (c0 === 71 /* 'G' */) {
+        if (line.startsWith('G92')) {
+          const em = /\bE(-?\d*\.?\d+)/.exec(line);
+          if (em) lastAbsE = parseFloat(em[1]) || 0;
+          continue;
+        }
+        if (line.startsWith('G1 ') || line.startsWith('G0 ')) {
+          if (line.includes('Z')) {
+            const zm = /\bZ(\d*\.?\d+)/.exec(line);
+            if (zm) {
+              const z = parseFloat(zm[1]);
+              if (Number.isFinite(z) && z >= 0 && z < 400) currentZ = z;
+            }
+          }
+          if ((inFlush || inPrimeTower) && line.includes('E')) {
+            const em = /\bE(-?\d*\.?\d+)/.exec(line);
+            if (em) {
+              const eVal = parseFloat(em[1]);
+              if (Number.isFinite(eVal)) {
+                const delta = relativeE ? eVal : eVal - lastAbsE;
+                if (!relativeE) lastAbsE = eVal;
+                if (delta > 0 && delta < 500) {
+                  if (inFlush) totalFlushMm += delta;
+                  else if (inPrimeTower) totalTowerMm += delta;
+                }
+              }
+            }
+          } else if (!relativeE && line.includes('E')) {
+            const em = /\bE(-?\d*\.?\d+)/.exec(line);
+            if (em) {
+              const eVal = parseFloat(em[1]);
+              if (Number.isFinite(eVal)) lastAbsE = eVal;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const transitions: SlotSwapTransition[] = [];
+  for (const [key, count] of pairCounts.entries()) {
+    const [fromSlot, toSlot] = key.split('>').map(Number);
+    transitions.push({ fromSlot, toSlot, count });
+  }
+
+  return {
+    swapCount: totalSwaps,
+    transitions,
+    flushGrams: Math.round(totalFlushMm * gramsPerMm * 10) / 10,
+    primeTowerGrams: Math.round(totalTowerMm * gramsPerMm * 10) / 10,
+    lastSwapHeightMm: Math.round(maxLastSwapZ * 10) / 10,
+  };
+}
+
 async function parse3mfBuffer(
   buffer: ArrayBuffer,
   fileName: string
@@ -886,6 +1105,8 @@ async function parse3mfBuffer(
     unitScale: number;
     vertices: number[];
     triangles: number[];
+    /** Optional per-triangle paint_color string (parallel to triangles/3) when Bambu brush paint is present */
+    paintColors?: Array<string | null>;
     components: Array<{
       objectId: string;
       path?: string;
@@ -924,6 +1145,8 @@ async function parse3mfBuffer(
 
       const verts: number[] = [];
       const tris: number[] = [];
+      let paintColors: Array<string | null> | undefined;
+      let hasAnyPaint = false;
       const components: Array<{
         objectId: string;
         path?: string;
@@ -942,6 +1165,7 @@ async function parse3mfBuffer(
           );
         }
         const tEls = meshEl.getElementsByTagName('triangle');
+        const tempPaint: Array<string | null> = new Array(tEls.length);
         for (let t = 0; t < tEls.length; t++) {
           const el = tEls[t];
           tris.push(
@@ -949,7 +1173,15 @@ async function parse3mfBuffer(
             parseInt(el.getAttribute('v2') || '0', 10),
             parseInt(el.getAttribute('v3') || '0', 10)
           );
+          const pc = el.getAttribute('paint_color');
+          if (pc) {
+            hasAnyPaint = true;
+            tempPaint[t] = pc;
+          } else {
+            tempPaint[t] = null;
+          }
         }
+        if (hasAnyPaint) paintColors = tempPaint;
       }
 
       const compEls = objEl.getElementsByTagName('component');
@@ -971,6 +1203,7 @@ async function parse3mfBuffer(
         unitScale,
         vertices: verts,
         triangles: tris,
+        ...(paintColors ? { paintColors } : {}),
         components,
       });
     }
@@ -997,6 +1230,10 @@ async function parse3mfBuffer(
 
   const allPositions: number[] = [];
   const rawComponents: RawComponentMesh[] = [];
+  const paintedTriBands: Array<{ minZ: number; maxZ: number; slotMask: number }> = [];
+  let hasAnyPaintedMesh = false;
+  let globalMinZ = Infinity;
+  let globalMaxZ = -Infinity;
   const tempVec = new THREE.Vector3();
 
   const emitObject = (
@@ -1045,10 +1282,16 @@ async function parse3mfBuffer(
 
     if (obj.triangles.length > 0 && obj.vertices.length > 0) {
       const partPositions: number[] = [];
+      const baseSlot = resolvedSlot ?? 0;
+      const paintArr = obj.paintColors;
+      if (paintArr) hasAnyPaintedMesh = true;
+
       for (let i = 0; i < obj.triangles.length; i += 3) {
         const i0 = obj.triangles[i] * 3;
         const i1 = obj.triangles[i + 1] * 3;
         const i2 = obj.triangles[i + 2] * 3;
+        let triMinZ = Infinity;
+        let triMaxZ = -Infinity;
 
         for (const idx of [i0, i1, i2]) {
           tempVec.set(
@@ -1059,6 +1302,27 @@ async function parse3mfBuffer(
           tempVec.applyMatrix4(parentMat);
           allPositions.push(tempVec.x, tempVec.y, tempVec.z);
           partPositions.push(tempVec.x, tempVec.y, tempVec.z);
+          if (tempVec.z < triMinZ) triMinZ = tempVec.z;
+          if (tempVec.z > triMaxZ) triMaxZ = tempVec.z;
+        }
+        if (triMinZ < globalMinZ) globalMinZ = triMinZ;
+        if (triMaxZ > globalMaxZ) globalMaxZ = triMaxZ;
+
+        if (paintArr) {
+          const pc = paintArr[i / 3];
+          let mask = 0;
+          if (pc) {
+            const decoded = decodeBambuPaintSlots(pc);
+            for (const s of decoded) {
+              if (s >= 0 && s < 16) mask |= 1 << s;
+            }
+          }
+          if (mask === 0 && baseSlot >= 0 && baseSlot < 16) {
+            mask = 1 << baseSlot;
+          }
+          if (mask !== 0) {
+            paintedTriBands.push({ minZ: triMinZ, maxZ: triMaxZ, slotMask: mask });
+          }
         }
       }
       if (partPositions.length >= 9) {
@@ -1257,8 +1521,10 @@ async function parse3mfBuffer(
         { detectedOnly: true }
       );
   const slicerMetadata = await extractBambu3mfMetadata(zip, domParser);
+  let detectedLayerHeight = 0.2;
+  let avgFilamentDensity = 1.24;
 
-  // Bambu project settings: per-AMS-slot filament colors/types + print sequence (present even if not sliced)
+  // Bambu project settings: per-AMS-slot filament colors/types + print sequence + slicer params
   const settingsPath = Object.keys(zip.files).find((f) =>
     f.toLowerCase().endsWith('metadata/project_settings.config')
   );
@@ -1268,11 +1534,23 @@ async function parse3mfBuffer(
         print_sequence?: string;
         filament_colour?: string[] | string;
         filament_type?: string[] | string;
+        filament_density?: string[] | string;
+        layer_height?: string | number;
+        sparse_infill_density?: string | number;
+        wall_loops?: string | number;
+        enable_support?: string | number | boolean;
       };
       const toList = (v: string[] | string | undefined) =>
         Array.isArray(v) ? v : typeof v === 'string' ? v.split(';') : [];
       const colours = toList(settings.filament_colour);
       const types = toList(settings.filament_type);
+      const densities = toList(settings.filament_density)
+        .map((d) => parseFloat(String(d)))
+        .filter((d) => Number.isFinite(d) && d > 0.7 && d < 2.5);
+      if (densities.length > 0) {
+        avgFilamentDensity = densities.reduce((a, b) => a + b, 0) / densities.length;
+      }
+
       const slots: ProjectFilamentSlot[] = [];
       colours.forEach((raw, idx) => {
         const cleaned = String(raw || '').trim().replace(/^#/, '');
@@ -1285,6 +1563,29 @@ async function parse3mfBuffer(
       });
       if (slots.length > 0) parsedModel.projectFilaments = slots;
 
+      const projSettings: ProjectPrintSettings = {};
+      const lh = parseFloat(String(settings.layer_height ?? ''));
+      if (Number.isFinite(lh) && lh >= 0.06 && lh <= 0.4) {
+        projSettings.layerHeightMm = lh;
+        detectedLayerHeight = lh;
+      }
+      const infillRaw = String(settings.sparse_infill_density ?? '').replace('%', '');
+      const infill = parseFloat(infillRaw);
+      if (Number.isFinite(infill) && infill >= 0 && infill <= 100) {
+        projSettings.infillPercent = Math.round(infill);
+      }
+      const walls = parseInt(String(settings.wall_loops ?? ''), 10);
+      if (Number.isFinite(walls) && walls >= 1 && walls <= 12) {
+        projSettings.wallLoops = walls;
+      }
+      if (settings.enable_support !== undefined) {
+        const sup = String(settings.enable_support).toLowerCase();
+        projSettings.supports = sup === '1' || sup === 'true';
+      }
+      if (Object.keys(projSettings).length > 0) {
+        parsedModel.projectPrintSettings = projSettings;
+      }
+
       if (slicerMetadata) {
         const seq = String(settings.print_sequence || '').toLowerCase();
         if (seq.includes('object')) slicerMetadata.printSequence = 'by_object';
@@ -1294,9 +1595,101 @@ async function parse3mfBuffer(
       // ignore malformed settings
     }
   }
+
+  // If sliced plate_*.gcode exists inside the .3mf, scan exact tool changes, flush & prime tower
   if (slicerMetadata) {
+    const gcodeStats = await extractBambuGcodeStats(zip, avgFilamentDensity);
+    if (gcodeStats && gcodeStats.swapCount > 0) {
+      slicerMetadata.gcodeSwapCount = gcodeStats.swapCount;
+      slicerMetadata.gcodeTransitions = gcodeStats.transitions;
+      if (gcodeStats.flushGrams > 0) slicerMetadata.gcodeFlushGrams = gcodeStats.flushGrams;
+      if (gcodeStats.primeTowerGrams > 0) {
+        slicerMetadata.gcodePrimeTowerGrams = gcodeStats.primeTowerGrams;
+      }
+      if (gcodeStats.lastSwapHeightMm > 0) {
+        slicerMetadata.gcodeLastSwapHeightMm = gcodeStats.lastSwapHeightMm;
+      }
+    }
     parsedModel.slicerMetadata = slicerMetadata;
   }
+
+  // Compute layer-by-layer swap count from triangle paint_color (for brush-painted Bambu .3mf files)
+  if (hasAnyPaintedMesh && paintedTriBands.length > 0 && globalMaxZ > globalMinZ) {
+    const heightMm = globalMaxZ - globalMinZ;
+    const totalLayers = Math.max(1, Math.min(4000, Math.ceil(heightMm / detectedLayerHeight)));
+    const layerMasks = new Int32Array(totalLayers);
+    let allSlotsMask = 0;
+
+    for (const band of paintedTriBands) {
+      const startL = Math.max(
+        0,
+        Math.min(totalLayers - 1, Math.floor((band.minZ - globalMinZ) / detectedLayerHeight))
+      );
+      const endL = Math.max(
+        startL,
+        Math.min(totalLayers - 1, Math.floor((band.maxZ - globalMinZ) / detectedLayerHeight))
+      );
+      allSlotsMask |= band.slotMask;
+      for (let l = startL; l <= endL; l++) {
+        layerMasks[l] |= band.slotMask;
+      }
+    }
+
+    const activeSlots: number[] = [];
+    for (let s = 0; s < 16; s++) {
+      if ((allSlotsMask & (1 << s)) !== 0) activeSlots.push(s);
+    }
+
+    if (activeSlots.length > 1) {
+      let currentSlot: number | null = null;
+      let totalSwaps = 0;
+      let lastSwapHeightMm = 0;
+      const pairCounts = new Map<string, number>();
+
+      for (let l = 0; l < totalLayers; l++) {
+        const mask = layerMasks[l];
+        if (mask === 0) continue;
+        const present: number[] = [];
+        for (const s of activeSlots) {
+          if ((mask & (1 << s)) !== 0) present.push(s);
+        }
+        if (present.length === 0) continue;
+        // Bambu optimization: print currently loaded slot first on the new layer
+        if (currentSlot !== null && present.includes(currentSlot)) {
+          present.splice(present.indexOf(currentSlot), 1);
+          present.unshift(currentSlot);
+        }
+        for (const s of present) {
+          if (currentSlot === null) {
+            currentSlot = s;
+            continue;
+          }
+          if (s !== currentSlot) {
+            totalSwaps++;
+            lastSwapHeightMm = (l + 1) * detectedLayerHeight;
+            const key = `${currentSlot}>${s}`;
+            pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+            currentSlot = s;
+          }
+        }
+      }
+
+      if (totalSwaps > 0) {
+        const transitions: SlotSwapTransition[] = [];
+        for (const [key, count] of pairCounts.entries()) {
+          const [fromSlot, toSlot] = key.split('>').map(Number);
+          transitions.push({ fromSlot, toSlot, count });
+        }
+        parsedModel.paintedSwaps = {
+          totalSwaps,
+          lastSwapHeightMm: Math.round(lastSwapHeightMm * 10) / 10,
+          activeSlots,
+          transitions,
+        };
+      }
+    }
+  }
+
   return parsedModel;
 }
 

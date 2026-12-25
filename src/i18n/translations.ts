@@ -36,7 +36,7 @@ export const TRANSLATIONS = {
 
     // MakerWorld Link Mode
     sourceTabFile: '上傳 3D 檔案',
-    sourceTabMakerWorld: 'MakerWorld 連結估價',
+    sourceTabMakerWorld: 'MakerWorld 連結',
     mwTitle: '貼上 MakerWorld 模型連結',
     mwSubtitle: '手機免下載 3MF！貼上 MakerWorld 網址，自動連結模型並依頁面顯示之切片克數與列印時間即時報價。',
     mwPlaceholder: 'https://makerworld.com/zh/models/123456-...',
@@ -64,14 +64,14 @@ export const TRANSLATIONS = {
     bambu3mfPlates: '盤',
 
     // Filament & AMS
-    sectionColors: '線材與多色列印（Bambu Studio 邏輯）',
+    sectionColors: '線材與多色設定（Bambu 邏輯）',
     amsHint: '支援「零件／物件分色」、「高度分層換色」與「AMS 多色混印」。',
     addColor: '新增 AMS 顏色',
     primaryColor: '主色',
     colorSlot: '顏色',
     colorShare: '比例',
     multicolorModeLabel: '多色上色方式',
-    multicolorModeComponent: '物件／零件分色',
+    multicolorModeComponent: '分件上色',
     multicolorModeLayer: '高度分層換色',
     multicolorModePainted: 'AMS 自由上色',
     componentColorHint: '依 Bambu Studio 規則：同一物件內的「零件」僅能逐層列印（含 AMS 換色與擦料塔）；獨立「物件」落底分開排盤後才可逐件／分盤列印。',

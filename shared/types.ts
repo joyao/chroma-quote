@@ -226,6 +226,12 @@ export interface DirectSlicerMetrics {
   targetPlates?: number;
   /** Footprint of ONE copy of the whole job (used to fit multiple copies on one plate) */
   footprintMm?: { x: number; y: number };
+  /** Exact flush waste grams parsed from Metadata/plate_*.gcode inside a sliced .3mf */
+  slicerFlushGrams?: number;
+  /** Exact prime tower grams parsed from Metadata/plate_*.gcode inside a sliced .3mf */
+  slicerPrimeTowerGrams?: number;
+  /** Exact filament change count parsed from .gcode or triangle paint_color in a .3mf */
+  slicerSwapCount?: number;
 }
 
 /** One AMS color change: the nozzle switches FROM one filament TO another (the incoming filament is flushed) */
