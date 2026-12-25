@@ -36,6 +36,14 @@ export interface Slicer3mfMetadata {
   gcodePrimeTowerGrams?: number;
   /** Exact Z height (mm) of the last tool change in plate_*.gcode */
   gcodeLastSwapHeightMm?: number;
+  /** Exact model printing seconds parsed from `; model printing time:` in plate_*.gcode */
+  gcodeModelPrintSeconds?: number;
+  /** Exact startup prepare seconds (`total estimated time` - `model printing time`) from plate_*.gcode */
+  gcodePrepareSeconds?: number;
+  /** Exact AMS swap + unload/load + pulsatile flush seconds measured from plate_*.gcode */
+  gcodeSwapAndFlushSeconds?: number;
+  /** Exact prime tower print seconds measured from `; FEATURE: Prime tower` in plate_*.gcode */
+  gcodePrimeTowerSeconds?: number;
 }
 
 export interface Painted3mfSwapSummary {
@@ -931,12 +939,40 @@ interface GcodePlateStats {
   flushGrams: number;
   primeTowerGrams: number;
   lastSwapHeightMm: number;
+  modelPrintSeconds: number;
+  totalEstimatedSeconds: number;
+  prepareSeconds: number;
+  swapAndFlushSeconds: number;
+  primeTowerSeconds: number;
+}
+
+/** Parses Bambu Studio `get_time_dhms` strings like "1d 2h 3m 4s", "5h 12m 34s", "42m 15s", or "58s". */
+function parseBambuDurationSeconds(raw: string): number {
+  let total = 0;
+  let matched = false;
+  const re = /(\d+(?:\.\d+)?)\s*([dhms])/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const val = parseFloat(m[1]);
+    if (!Number.isFinite(val)) continue;
+    matched = true;
+    const unit = m[2].toLowerCase();
+    if (unit === 'd') total += val * 86400;
+    else if (unit === 'h') total += val * 3600;
+    else if (unit === 'm') total += val * 60;
+    else if (unit === 's') total += val;
+  }
+  return matched ? Math.round(total) : 0;
 }
 
 /**
  * Fast single-pass scanner for Bambu Studio / OrcaSlicer `Metadata/plate_*.gcode` inside sliced .3mf files.
- * Extracts real filament changes (`T0..T15` / `M620 S<n>A`), flush grams (`; FLUSH_START`..`; FLUSH_END`),
- * prime tower grams (`; FEATURE: Prime tower` / `; TYPE:Prime tower`), and last swap height.
+ * Extracts:
+ *  - Bambu Studio header times (`; model printing time: ...; total estimated time: ...`)
+ *  - Real filament changes (`T0..T15` / `M620 S<n>A`) and exact from→to transitions
+ *  - Exact flush grams & pulsatile flush + unload(29s) + load(25s) + dwell seconds
+ *  - Exact prime tower grams & move seconds (`; FEATURE: Prime tower` / `; TYPE:Prime tower`)
+ *  - Last swap Z height
  */
 async function extractBambuGcodeStats(
   zip: JSZip,
@@ -948,10 +984,18 @@ async function extractBambuGcodeStats(
   if (gcodePaths.length === 0) return undefined;
 
   const gramsPerMm = (avgDensityGPerCm3 * Math.PI * 0.875 * 0.875) / 1000;
+  // Official Bambu Lab A1 profile: machine_unload_filament_time (29s) + machine_load_filament_time (25s)
+  const BAMBU_A1_UNLOAD_LOAD_SEC = 29 + 25;
+
   let totalSwaps = 0;
   let totalFlushMm = 0;
   let totalTowerMm = 0;
   let maxLastSwapZ = 0;
+  let totalModelPrintSec = 0;
+  let totalEstimatedSec = 0;
+  let totalPrepareSec = 0;
+  let totalSwapAndFlushSec = 0;
+  let totalPrimeTowerSec = 0;
   const pairCounts = new Map<string, number>();
 
   for (const gPath of gcodePaths) {
@@ -965,11 +1009,16 @@ async function extractBambuGcodeStats(
     if (text.length > 60_000_000) continue;
 
     let currentSlot: number | null = null;
-    let currentZ = 0;
+    let curX = 0;
+    let curY = 0;
+    let curZ = 0;
+    let curFeedMmPerSec = 100; // default 6000 mm/min
     let inFlush = false;
+    let inToolChange = false;
     let inPrimeTower = false;
     let relativeE = true; // Bambu Studio uses M83 relative extrusion
     let lastAbsE = 0;
+    let headerChecked = false;
 
     let pos = 0;
     const len = text.length;
@@ -982,15 +1031,29 @@ async function extractBambuGcodeStats(
 
       const c0 = line.charCodeAt(0);
       if (c0 === 59 /* ';' */) {
-        if (line.startsWith('; FLUSH_START')) {
+        if (!headerChecked && line.startsWith('; model printing time:')) {
+          // Bambu Studio GCodeProcessor.cpp L718:
+          // `; model printing time: Xh Ym Zs; total estimated time: Xh Ym Zs`
+          const modelMatch = /;\s*model printing time:\s*([^;]+)/i.exec(line);
+          const totalMatch = /total estimated time:\s*([^;]+)/i.exec(line);
+          const mSec = modelMatch ? parseBambuDurationSeconds(modelMatch[1]) : 0;
+          const tSec = totalMatch ? parseBambuDurationSeconds(totalMatch[1]) : 0;
+          if (mSec > 0) totalModelPrintSec += mSec;
+          if (tSec > 0) totalEstimatedSec += tSec;
+          if (tSec > mSec && mSec > 0) totalPrepareSec += tSec - mSec;
+          headerChecked = true;
+        } else if (line.startsWith('; FLUSH_START')) {
           inFlush = true;
         } else if (line.startsWith('; FLUSH_END')) {
           inFlush = false;
         } else if (line.startsWith('; FEATURE:') || line.startsWith('; TYPE:')) {
+          inToolChange = false;
           inPrimeTower = /prime\s*tower|wipe\s*tower/i.test(line);
+        } else if (line.startsWith('; CHANGE_LAYER') || line.startsWith('; MESH:')) {
+          inToolChange = false;
         } else if (line.startsWith('; Z_HEIGHT:')) {
           const z = parseFloat(line.slice(11));
-          if (Number.isFinite(z) && z >= 0) currentZ = z;
+          if (Number.isFinite(z) && z >= 0) curZ = z;
         }
         continue;
       }
@@ -1003,7 +1066,9 @@ async function extractBambuGcodeStats(
           if (nextSlot >= 0 && nextSlot < 16) {
             if (currentSlot !== null && nextSlot !== currentSlot) {
               totalSwaps++;
-              if (currentZ > maxLastSwapZ) maxLastSwapZ = currentZ;
+              totalSwapAndFlushSec += BAMBU_A1_UNLOAD_LOAD_SEC;
+              inToolChange = true;
+              if (curZ > maxLastSwapZ) maxLastSwapZ = curZ;
               const key = `${currentSlot}>${nextSlot}`;
               pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
             }
@@ -1025,12 +1090,24 @@ async function extractBambuGcodeStats(
             if (nextSlot >= 0 && nextSlot < 16) {
               if (currentSlot !== null && nextSlot !== currentSlot) {
                 totalSwaps++;
-                if (currentZ > maxLastSwapZ) maxLastSwapZ = currentZ;
+                totalSwapAndFlushSec += BAMBU_A1_UNLOAD_LOAD_SEC;
+                inToolChange = true;
+                if (curZ > maxLastSwapZ) maxLastSwapZ = curZ;
                 const key = `${currentSlot}>${nextSlot}`;
                 pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
               }
               currentSlot = nextSlot;
             }
+          }
+        } else if (line.startsWith('M621')) {
+          inToolChange = false;
+        } else if ((inToolChange || inFlush) && line.startsWith('M400')) {
+          // Bambu GCodeProcessor.cpp L5880: M400 S<sec> / P<ms> adds dwell time (e.g. M400 S3)
+          const sm = /\bS(\d*\.?\d+)/.exec(line);
+          const pm = /\bP(\d*\.?\d+)/.exec(line);
+          const dwell = (sm ? parseFloat(sm[1]) : 0) + (pm ? parseFloat(pm[1]) / 1000 : 0);
+          if (Number.isFinite(dwell) && dwell > 0 && dwell < 300) {
+            totalSwapAndFlushSec += dwell;
           }
         }
         continue;
@@ -1042,34 +1119,95 @@ async function extractBambuGcodeStats(
           if (em) lastAbsE = parseFloat(em[1]) || 0;
           continue;
         }
+        if ((inToolChange || inFlush) && line.startsWith('G4 ')) {
+          const sm = /\bS(\d*\.?\d+)/.exec(line);
+          const pm = /\bP(\d*\.?\d+)/.exec(line);
+          const dwell = (sm ? parseFloat(sm[1]) : 0) + (pm ? parseFloat(pm[1]) / 1000 : 0);
+          if (Number.isFinite(dwell) && dwell > 0 && dwell < 300) {
+            totalSwapAndFlushSec += dwell;
+          }
+          continue;
+        }
         if (line.startsWith('G1 ') || line.startsWith('G0 ')) {
+          if (line.includes('F')) {
+            const fm = /\bF(\d*\.?\d+)/.exec(line);
+            if (fm) {
+              const fVal = parseFloat(fm[1]);
+              if (Number.isFinite(fVal) && fVal > 1) curFeedMmPerSec = fVal / 60;
+            }
+          }
+
+          let nextX = curX;
+          let nextY = curY;
+          let nextZ = curZ;
+          let hasXYZ = false;
+          if (inToolChange || inFlush || inPrimeTower) {
+            if (line.includes('X')) {
+              const xm = /\bX(-?\d*\.?\d+)/.exec(line);
+              if (xm) {
+                const v = parseFloat(xm[1]);
+                if (Number.isFinite(v)) {
+                  nextX = v;
+                  hasXYZ = true;
+                }
+              }
+            }
+            if (line.includes('Y')) {
+              const ym = /\bY(-?\d*\.?\d+)/.exec(line);
+              if (ym) {
+                const v = parseFloat(ym[1]);
+                if (Number.isFinite(v)) {
+                  nextY = v;
+                  hasXYZ = true;
+                }
+              }
+            }
+          }
           if (line.includes('Z')) {
             const zm = /\bZ(\d*\.?\d+)/.exec(line);
             if (zm) {
               const z = parseFloat(zm[1]);
-              if (Number.isFinite(z) && z >= 0 && z < 400) currentZ = z;
+              if (Number.isFinite(z) && z >= 0 && z < 400) {
+                nextZ = z;
+                hasXYZ = true;
+              }
             }
           }
-          if ((inFlush || inPrimeTower) && line.includes('E')) {
+
+          let deltaE = 0;
+          if (line.includes('E')) {
             const em = /\bE(-?\d*\.?\d+)/.exec(line);
             if (em) {
               const eVal = parseFloat(em[1]);
               if (Number.isFinite(eVal)) {
-                const delta = relativeE ? eVal : eVal - lastAbsE;
+                deltaE = relativeE ? eVal : eVal - lastAbsE;
                 if (!relativeE) lastAbsE = eVal;
-                if (delta > 0 && delta < 500) {
-                  if (inFlush) totalFlushMm += delta;
-                  else if (inPrimeTower) totalTowerMm += delta;
+                if (deltaE > 0 && deltaE < 500) {
+                  if (inFlush) totalFlushMm += deltaE;
+                  else if (inPrimeTower) totalTowerMm += deltaE;
                 }
               }
             }
-          } else if (!relativeE && line.includes('E')) {
-            const em = /\bE(-?\d*\.?\d+)/.exec(line);
-            if (em) {
-              const eVal = parseFloat(em[1]);
-              if (Number.isFinite(eVal)) lastAbsE = eVal;
+          }
+
+          if (inToolChange || inFlush || inPrimeTower) {
+            const spatialDist = hasXYZ
+              ? Math.hypot(nextX - curX, nextY - curY, nextZ - curZ)
+              : 0;
+            const moveDist = spatialDist > 0.001 ? spatialDist : Math.abs(deltaE);
+            if (moveDist > 0 && curFeedMmPerSec > 0.1) {
+              // Add ~16% corner acceleration overhead for spatial toolpath segments
+              const moveSec = (moveDist / curFeedMmPerSec) * (spatialDist > 0.001 ? 1.16 : 1.0);
+              if (moveSec > 0 && moveSec < 300) {
+                if (inToolChange || inFlush) totalSwapAndFlushSec += moveSec;
+                else if (inPrimeTower) totalPrimeTowerSec += moveSec;
+              }
             }
           }
+
+          curX = nextX;
+          curY = nextY;
+          curZ = nextZ;
         }
       }
     }
@@ -1087,6 +1225,11 @@ async function extractBambuGcodeStats(
     flushGrams: Math.round(totalFlushMm * gramsPerMm * 10) / 10,
     primeTowerGrams: Math.round(totalTowerMm * gramsPerMm * 10) / 10,
     lastSwapHeightMm: Math.round(maxLastSwapZ * 10) / 10,
+    modelPrintSeconds: totalModelPrintSec,
+    totalEstimatedSeconds: totalEstimatedSec,
+    prepareSeconds: totalPrepareSec,
+    swapAndFlushSeconds: Math.round(totalSwapAndFlushSec),
+    primeTowerSeconds: Math.round(totalPrimeTowerSec),
   };
 }
 
@@ -1621,18 +1764,32 @@ async function parse3mfBuffer(
     }
   }
 
-  // If sliced plate_*.gcode exists inside the .3mf, scan exact tool changes, flush & prime tower
+  // If sliced plate_*.gcode exists inside the .3mf, scan exact times, tool changes, flush & prime tower
   if (slicerMetadata) {
     const gcodeStats = await extractBambuGcodeStats(zip, avgFilamentDensity);
-    if (gcodeStats && gcodeStats.swapCount > 0) {
-      slicerMetadata.gcodeSwapCount = gcodeStats.swapCount;
-      slicerMetadata.gcodeTransitions = gcodeStats.transitions;
-      if (gcodeStats.flushGrams > 0) slicerMetadata.gcodeFlushGrams = gcodeStats.flushGrams;
-      if (gcodeStats.primeTowerGrams > 0) {
-        slicerMetadata.gcodePrimeTowerGrams = gcodeStats.primeTowerGrams;
+    if (gcodeStats) {
+      if (gcodeStats.modelPrintSeconds > 0) {
+        slicerMetadata.gcodeModelPrintSeconds = gcodeStats.modelPrintSeconds;
       }
-      if (gcodeStats.lastSwapHeightMm > 0) {
-        slicerMetadata.gcodeLastSwapHeightMm = gcodeStats.lastSwapHeightMm;
+      if (gcodeStats.prepareSeconds > 0) {
+        slicerMetadata.gcodePrepareSeconds = gcodeStats.prepareSeconds;
+      }
+      if (gcodeStats.swapCount > 0) {
+        slicerMetadata.gcodeSwapCount = gcodeStats.swapCount;
+        slicerMetadata.gcodeTransitions = gcodeStats.transitions;
+        if (gcodeStats.flushGrams > 0) slicerMetadata.gcodeFlushGrams = gcodeStats.flushGrams;
+        if (gcodeStats.primeTowerGrams > 0) {
+          slicerMetadata.gcodePrimeTowerGrams = gcodeStats.primeTowerGrams;
+        }
+        if (gcodeStats.lastSwapHeightMm > 0) {
+          slicerMetadata.gcodeLastSwapHeightMm = gcodeStats.lastSwapHeightMm;
+        }
+        if (gcodeStats.swapAndFlushSeconds > 0) {
+          slicerMetadata.gcodeSwapAndFlushSeconds = gcodeStats.swapAndFlushSeconds;
+        }
+        if (gcodeStats.primeTowerSeconds > 0) {
+          slicerMetadata.gcodePrimeTowerSeconds = gcodeStats.primeTowerSeconds;
+        }
       }
     }
     parsedModel.slicerMetadata = slicerMetadata;

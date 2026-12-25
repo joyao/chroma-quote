@@ -267,6 +267,357 @@ export const BAMBU_A1_LIMITS = {
 } as const;
 
 /**
+ * Official Bambu Lab A1 (0.4 mm nozzle) kinematics & process speeds sourced directly from
+ * `bambulab/BambuStudio`:
+ *  - `resources/profiles/BBL/machine/Bambu Lab A1 0.4 nozzle.json`
+ *  - `resources/profiles/BBL/process/0.20mm Standard @BBL A1.json`
+ *  - `resources/profiles/BBL/filament/Bambu PLA Basic @BBL A1.json`
+ *  - `src/libslic3r/GCode/GCodeProcessor.cpp` & `GCode.cpp`
+ */
+export const BAMBU_A1_KINEMATICS = {
+  /** `machine_unload_filament_time` (s) */
+  unloadFilamentSeconds: 29,
+  /** `machine_load_filament_time` (s) — A1 overrides default 29 s to 25 s */
+  loadFilamentSeconds: 25,
+  /** Cut, park, M400 S3 dwell, and nozzle wipe moves per AMS swap (s) */
+  cutWipeSeconds: 7,
+  /** `machine_prepare_compensation_time` (260 s) + homing/heating/purge-line */
+  prepareCompensationSeconds: 260,
+  /** `slow_down_layer_time` (s) for Bambu PLA Basic @BBL A1 */
+  slowDownLayerTimeSeconds: 6,
+  /** Official A1 0.20 mm Standard speeds (mm/s) */
+  outerWallSpeedMmS: 200,
+  innerWallSpeedMmS: 300,
+  sparseInfillSpeedMmS: 270,
+  internalSolidSpeedMmS: 250,
+  topSurfaceSpeedMmS: 200,
+  initialLayerSpeedMmS: 70,
+  overhangAvgSpeedMmS: 36,
+  supportSpeedMmS: 150,
+  supportInterfaceSpeedMmS: 80,
+  primeTowerMaxSpeedMmS: 90,
+  /** Official A1 accelerations (mm/s²) */
+  defaultAccelMmS2: 6000,
+  outerWallAccelMmS2: 5000,
+  topSurfaceAccelMmS2: 2000,
+  initialLayerAccelMmS2: 500,
+  /** Official A1 XY junction jerk (mm/s) */
+  jerkXyMmS: 9,
+  /** 1.75 mm filament cross-section area (mm²) */
+  filamentAreaMm2: Math.PI * 0.875 * 0.875,
+  /** Slow pulse feedrate in Bambu A1 `change_filament_gcode` (`F50` = 0.833 mm/s × 2.405 mm²) */
+  flushSlowPulseMm3PerSec: (50 / 60) * Math.PI * 0.875 * 0.875,
+} as const;
+
+/**
+ * Closed-form equivalent of Bambu Studio's `GCodeProcessor::TimeBlock::calculate_trapezoid()`.
+ * Returns the true average velocity (mm/s) over a segment of length `runLenMm` starting and
+ * ending at corner junction speed `vJunction` under acceleration `accelMmS2`.
+ */
+export function trapezoidalEffectiveSpeed(
+  nominalSpeedMmS: number,
+  accelMmS2: number,
+  vJunctionMmS: number,
+  runLenMm: number
+): number {
+  const v = Math.max(5, nominalSpeedMmS);
+  const vj = Math.min(v * 0.95, Math.max(5, vJunctionMmS));
+  const a = Math.max(200, accelMmS2);
+  const L = Math.max(0.5, runLenMm);
+  const dRamp = (v * v - vj * vj) / a;
+  if (L >= dRamp) {
+    const tRamp = (2 * (v - vj)) / a;
+    const tCruise = (L - dRamp) / v;
+    return L / (tRamp + tCruise);
+  }
+  // Triangle velocity profile: segment too short to reach nominal speed
+  const vPeak = Math.sqrt(vj * vj + a * L);
+  const t = (2 * (vPeak - vj)) / a;
+  return L / Math.max(1e-5, t);
+}
+
+/**
+ * Bambu Studio A1 pulsatile flushing volumetric rate (mm³/s).
+ * In `Bambu Lab A1 0.4 nozzle.json` `change_filament_gcode` & `GCode.cpp` L996:
+ * 90% of flush volume extrudes at `filament_max_volumetric_speed` and 10% pulses at `F50` (~2.0 mm³/s).
+ */
+export function computeBambuA1FlushRateMm3PerSec(maxVolumetricFlowMm3PerSec: number): number {
+  const qFast = Math.max(4, maxVolumetricFlowMm3PerSec || 18);
+  const qSlow = BAMBU_A1_KINEMATICS.flushSlowPulseMm3PerSec;
+  return 1 / (0.9 / qFast + 0.1 / qSlow);
+}
+
+export interface BambuA1ProfileEstimate {
+  /** Total plastic volume including shells, top/bottom solid layers, sparse infill & supports (cm³) */
+  plasticCm3: number;
+  /** Uncooled kinematic extrusion + travel/retraction time for 1 copy (seconds) */
+  rawExtrusionSeconds: number;
+  /** Layer count for Z height / layerHeight */
+  totalLayers: number;
+  /** Effective average volumetric flow of this geometry (mm³/s) */
+  avgVolumetricFlowMm3PerSec: number;
+}
+
+/**
+ * Bambu Studio–faithful multi-feature kinematic estimator for Bambu Lab A1 (0.4 mm nozzle).
+ * Decomposes any 3D mesh into Initial Layer, Outer Wall (with overhang slowdown), Inner Walls,
+ * Top/Bottom Solid Shells (5 top + 3 bottom + sloped internal skin), Sparse Infill (pattern-aware),
+ * Supports (+ slow support interface), and per-layer travel/retraction overhead, applying
+ * trapezoidal acceleration lookahead (`6000 mm/s²` default, `5000 mm/s²` outer wall, `9 mm/s` jerk).
+ */
+export function estimateBambuA1Profile(params: {
+  volumeCm3: number;
+  surfaceAreaCm2: number;
+  heightMm: number;
+  layerHeightMm: number;
+  infillPercent: number;
+  infillPattern: InfillPatternSpec;
+  wallLoops: number;
+  supports: SupportLevel;
+  maxVolumetricFlowMm3PerSec: number;
+}): BambuA1ProfileEstimate {
+  const volCm3 = Math.max(0.05, params.volumeCm3);
+  const areaCm2 = Math.max(0.5, params.surfaceAreaCm2);
+  const h = Math.max(0.08, Math.min(0.36, params.layerHeightMm || 0.2));
+  const safeZ = Math.max(h, params.heightMm > 0 ? params.heightMm : Math.cbrt(volCm3 * 1000));
+  const totalLayers = Math.max(1, Math.ceil(safeZ / h));
+  const maxVolFlow = Math.max(4, params.maxVolumetricFlowMm3PerSec || 18);
+  const wallLoops = Math.max(1, Math.min(8, Math.round(params.wallLoops || 2)));
+  const infillPct = Math.max(0, Math.min(100, params.infillPercent ?? 15));
+  const pattern = params.infillPattern;
+
+  const avgCrossSecMm2 = (volCm3 * 1000) / safeZ;
+  const horizAreaCm2 = Math.max(
+    areaCm2 * 0.16,
+    Math.min(areaCm2 * 0.65, (avgCrossSecMm2 * 2.2) / 100)
+  );
+  const vertAreaCm2 = Math.max(areaCm2 * 0.35, areaCm2 - horizAreaCm2);
+
+  // Dimensionless shape complexity ψ = A / (6·V^(2/3)): ~1.0 for cube, ~2.3+ for Benchy / figurines
+  const psi = Math.max(0.8, Math.min(6.0, areaCm2 / Math.max(0.5, 6 * Math.pow(volCm3, 2 / 3))));
+  const avgPerimMm = (vertAreaCm2 * 100) / safeZ;
+  const sqPerimMm = 4 * Math.sqrt(Math.max(4, avgCrossSecMm2));
+  const outlineComplexity = Math.max(0.9, Math.min(5.5, avgPerimMm / Math.max(4, sqPerimMm)));
+
+  // Characteristic straight-run segment length between direction changes (mm)
+  const runLenMm = Math.max(
+    1.8,
+    Math.min(55, Math.sqrt(Math.max(4, avgCrossSecMm2)) / (outlineComplexity * 1.55))
+  );
+
+  // Shell plastic decomposition matching Bambu 0.20mm Standard @BBL A1:
+  // Outer wall (0.42 mm) + Inner walls (0.45 mm) + 5 top (min 1.0 mm) & 3 bottom (min 0.6 mm) shells
+  const outerWallCm3Raw = vertAreaCm2 * (0.42 / 10);
+  const innerWallCm3Raw = vertAreaCm2 * ((Math.max(0, wallLoops - 1) * 0.45) / 10) * 0.92;
+  const topThickMm = Math.max(1.0, 5 * h);
+  const botThickMm = Math.max(0.6, 3 * h);
+  const slopeSkinBonus = 1 + Math.min(0.45, Math.max(0, psi - 1.0) * 0.28);
+  const horizShellCm3Raw =
+    (horizAreaCm2 / 2) * ((topThickMm + botThickMm) / 10) * 0.95 * slopeSkinBonus;
+
+  const rawShellTotal = outerWallCm3Raw + innerWallCm3Raw + horizShellCm3Raw;
+  const shellCap = Math.min(volCm3, rawShellTotal);
+  const shellScale = rawShellTotal > 0 ? shellCap / rawShellTotal : 0;
+
+  const outerWallCm3 = outerWallCm3Raw * shellScale;
+  const innerWallCm3 = innerWallCm3Raw * shellScale;
+  const horizShellCm3 = horizShellCm3Raw * shellScale;
+
+  const horizLayers = Math.max(2, Math.round((topThickMm + botThickMm) / h));
+  const initLayerFrac = Math.min(0.4, 1 / horizLayers);
+  const topSurfFrac = Math.min(0.4, 1 / horizLayers);
+  const solidInfillFrac = Math.max(0, 1 - initLayerFrac - topSurfFrac);
+
+  const initLayerCm3 = horizShellCm3 * initLayerFrac + (outerWallCm3 + innerWallCm3) / totalLayers;
+  const topSurfCm3 = horizShellCm3 * topSurfFrac;
+  const solidInfillCm3 = horizShellCm3 * solidInfillFrac;
+  const bodyOuterCm3 = Math.max(0, outerWallCm3 * (1 - 1 / totalLayers));
+  const bodyInnerCm3 = Math.max(0, innerWallCm3 * (1 - 1 / totalLayers));
+
+  const interiorCm3 = Math.max(0, volCm3 - shellCap);
+  const isSolidInfill = infillPct >= 99;
+  const effInfillFrac = isSolidInfill
+    ? 1.0
+    : Math.min(1.0, (infillPct / 100) * pattern.volumeFactor);
+  const sparseInfillCm3 = interiorCm3 * effInfillFrac;
+  const basePlasticCm3 = Math.max(0.05, shellCap + sparseInfillCm3);
+  const supMul = params.supports === 'heavy' ? 1.24 : params.supports === 'light' ? 1.1 : 1.0;
+  const supportCm3 = basePlasticCm3 * (supMul - 1);
+  const totalPlasticCm3 = basePlasticCm3 + supportCm3;
+
+  const featureSec = (
+    cm3: number,
+    lineWidthMm: number,
+    nomSpeedMmS: number,
+    accelMmS2: number,
+    vJuncMmS: number,
+    segLenMm: number
+  ) => {
+    if (cm3 <= 0) return 0;
+    const crossSec = lineWidthMm * h;
+    const pathLenMm = (cm3 * 1000) / crossSec;
+    const flowCappedSpeed = Math.min(nomSpeedMmS, maxVolFlow / crossSec);
+    const vEff = trapezoidalEffectiveSpeed(flowCappedSpeed, accelMmS2, vJuncMmS, segLenMm);
+    return pathLenMm / vEff;
+  };
+
+  const K = BAMBU_A1_KINEMATICS;
+  const overhangFrac = Math.max(0.03, Math.min(0.28, (psi - 1.1) * 0.16));
+  const outerWallSec =
+    featureSec(
+      bodyOuterCm3 * (1 - overhangFrac),
+      0.42,
+      K.outerWallSpeedMmS,
+      K.outerWallAccelMmS2,
+      K.jerkXyMmS,
+      runLenMm
+    ) +
+    featureSec(
+      bodyOuterCm3 * overhangFrac,
+      0.42,
+      K.overhangAvgSpeedMmS,
+      3000,
+      7,
+      runLenMm * 0.6
+    );
+  const innerWallSec = featureSec(
+    bodyInnerCm3,
+    0.45,
+    K.innerWallSpeedMmS,
+    K.defaultAccelMmS2,
+    K.jerkXyMmS + 1,
+    runLenMm * 1.05
+  );
+  const initLayerSec = featureSec(
+    initLayerCm3,
+    0.5,
+    K.initialLayerSpeedMmS,
+    K.initialLayerAccelMmS2,
+    7,
+    runLenMm * 0.8
+  );
+  const topSurfSec = featureSec(
+    topSurfCm3,
+    0.42,
+    K.topSurfaceSpeedMmS,
+    K.topSurfaceAccelMmS2,
+    K.jerkXyMmS,
+    runLenMm * 0.9
+  );
+  const solidInfillSec = featureSec(
+    solidInfillCm3,
+    0.42,
+    K.internalSolidSpeedMmS,
+    K.defaultAccelMmS2,
+    K.jerkXyMmS + 1,
+    runLenMm
+  );
+
+  // Bambu Studio automatically converts >= 99% sparse infill into continuous rectilinear solid infill;
+  // above 50% infill, long passes also lengthen average straight segments smoothly.
+  let sparseInfillSec = 0;
+  if (sparseInfillCm3 > 0) {
+    if (isSolidInfill) {
+      // 100% rectilinear still reverses 180° at walls with overlap & corner decel (~12–13 mm³/s avg on A1)
+      sparseInfillSec =
+        featureSec(
+          sparseInfillCm3,
+          0.42,
+          K.internalSolidSpeedMmS,
+          K.defaultAccelMmS2,
+          K.jerkXyMmS,
+          Math.min(runLenMm, 12)
+        ) * 1.12;
+    } else {
+      const highInfillBlend = Math.max(0, Math.min(1, (infillPct - 50) / 50));
+      const basePatternRunLen = Math.min(
+        runLenMm * 1.15,
+        7.5 / Math.pow(Math.max(0.7, pattern.timeFactor), 1.4)
+      );
+      const infillRunLen =
+        basePatternRunLen +
+        (Math.min(runLenMm, 12) - basePatternRunLen) * highInfillBlend * 0.65;
+      const effPatternTimeFactor = 1 + (pattern.timeFactor - 1) * (1 - highInfillBlend * 0.55);
+      sparseInfillSec =
+        featureSec(
+          sparseInfillCm3,
+          0.45,
+          K.sparseInfillSpeedMmS,
+          K.defaultAccelMmS2,
+          K.jerkXyMmS,
+          infillRunLen
+        ) * effPatternTimeFactor;
+    }
+  }
+
+  const supportSec =
+    featureSec(
+      supportCm3 * 0.8,
+      0.42,
+      K.supportSpeedMmS,
+      K.defaultAccelMmS2,
+      K.jerkXyMmS,
+      Math.min(runLenMm, 7)
+    ) +
+    featureSec(
+      supportCm3 * 0.2,
+      0.42,
+      K.supportInterfaceSpeedMmS,
+      3000,
+      7,
+      Math.min(runLenMm, 4.5)
+    );
+
+  // Per-layer non-extrusion moves: travels (700 mm/s, short-move accel 250 mm/s²),
+  // retractions (0.8 mm @ 30 mm/s), Z-hop, and seam/gap transitions
+  const retractsPerLayer =
+    2.4 +
+    outlineComplexity * 2.1 +
+    (sparseInfillCm3 > 0 ? 1.8 : 0) +
+    (supportCm3 > 0 ? 3.0 : 0);
+  const travelAndRetractSec = totalLayers * (0.26 + retractsPerLayer * 0.36);
+
+  const rawExtrusionSeconds = Math.max(
+    1,
+    outerWallSec +
+      innerWallSec +
+      initLayerSec +
+      topSurfSec +
+      solidInfillSec +
+      sparseInfillSec +
+      supportSec +
+      travelAndRetractSec
+  );
+
+  return {
+    plasticCm3: totalPlasticCm3,
+    rawExtrusionSeconds,
+    totalLayers,
+    avgVolumetricFlowMm3PerSec: (totalPlasticCm3 * 1000) / rawExtrusionSeconds,
+  };
+}
+
+/**
+ * Applies Bambu PLA `slow_down_layer_time` (6 s/layer) cooling floor at the plate level.
+ * Smoothly lifts narrow/tapered layers without over-penalizing chunky parts, and disappears
+ * naturally when multiple copies share a plate and fill each layer beyond 6 s.
+ */
+function applyBambuCoolingFloorSeconds(
+  plateRawExtrusionSeconds: number,
+  totalLayers: number
+): number {
+  if (totalLayers <= 0) return plateRawExtrusionSeconds;
+  const minLayerSec = BAMBU_A1_KINEMATICS.slowDownLayerTimeSeconds;
+  const avgLayerSec = plateRawExtrusionSeconds / totalLayers;
+  if (avgLayerSec >= 14) return plateRawExtrusionSeconds;
+  const cooledLayerSec = Math.max(
+    minLayerSec,
+    avgLayerSec + minLayerSec * Math.exp(-avgLayerSec / 4.2) * 0.6
+  );
+  return cooledLayerSec * totalLayers;
+}
+
+/**
  * Relative flush multiplier for one AMS swap FROM → TO (1.0 ≈ an "average" swap ≈ 280–350 mm³).
  * Mirrors Bambu Studio's flushing-volume matrix:
  *  - dark → light (e.g. black → white) needs the most flushing (~1.8–2.2×)
@@ -1107,49 +1458,24 @@ export function calculateServerQuote(
   const scaledVolumeCm3 = Math.max(0.05, req.volumeCm3 * scale * scale * scale);
   const scaledSurfaceAreaCm2 = Math.max(0.5, req.surfaceAreaCm2 * scale * scale);
 
-  // Shell + infill plastic volume model (accounts for infill % AND sparse infill pattern)
+  // Unified Bambu Lab A1 shell + infill + kinematic time model
   const infillPatternSpec = resolveInfillPattern(req.infillPattern);
-  const computePlasticProfile = (
-    volCm3: number,
-    areaCm2: number,
-    pInfillPct: number,
-    pPattern: InfillPatternSpec,
-    pWallLoops: number,
-    pSupports: SupportLevel
-  ) => {
-    const wallThicknessCm = (pWallLoops * 0.42) / 10;
-    const shellCm3 = Math.min(volCm3, areaCm2 * wallThicknessCm * 0.82);
-    const interiorCm3 = Math.max(0, volCm3 - shellCm3);
-    const effectiveInfillFrac =
-      pInfillPct >= 99
-        ? 1.0
-        : Math.min(1.0, (Math.max(0, pInfillPct) / 100) * pPattern.volumeFactor);
-    const infillCm3 = interiorCm3 * effectiveInfillFrac;
-    const baseCm3 = Math.max(0.05, shellCm3 + infillCm3);
-    const supMul = pSupports === 'heavy' ? 1.24 : pSupports === 'light' ? 1.1 : 1.0;
-    const supTimeMul = pSupports === 'heavy' ? 1.22 : pSupports === 'light' ? 1.1 : 1.0;
-    const infillShare = baseCm3 > 0 ? infillCm3 / baseCm3 : 0;
-    const patternTimeMul = 1 + infillShare * (pPattern.timeFactor - 1);
-    return {
-      plasticCm3: baseCm3 * supMul,
-      patternTimeMul,
-      supTimeMul,
-    };
-  };
-
-  const currentProfile = computePlasticProfile(
-    scaledVolumeCm3,
-    scaledSurfaceAreaCm2,
-    infillPct,
-    infillPatternSpec,
+  const currentProfile = estimateBambuA1Profile({
+    volumeCm3: scaledVolumeCm3,
+    surfaceAreaCm2: scaledSurfaceAreaCm2,
+    heightMm: scaledDimensionsMm.z,
+    layerHeightMm: layerHeight,
+    infillPercent: infillPct,
+    infillPattern: infillPatternSpec,
     wallLoops,
-    req.supports
-  );
+    supports: req.supports,
+    maxVolumetricFlowMm3PerSec: pricing.volumetricFlowMm3PerSec,
+  });
   const singlePartPlasticCm3 = currentProfile.plasticCm3;
 
   // For sliced .3mf / MakerWorld direct metrics: if the user adjusts infill %, infill pattern,
   // wall loops, layer height, or supports away from the file's baseline settings, scale the
-  // model plastic weight and extrusion time proportionally instead of ignoring those controls!
+  // model plastic weight and extrusion time using the exact Bambu A1 kinematic ratio!
   let directPlasticRatio = 1;
   let directExtrusionTimeRatio = 1;
   if (useDirectMetrics) {
@@ -1168,74 +1494,45 @@ export function calculateServerQuote(
       req.supports !== baseSupports;
 
     if (settingsChanged) {
-      if (req.volumeCm3 > 0 && req.surfaceAreaCm2 > 0) {
-        const unscaledVol = Math.max(0.05, req.volumeCm3);
-        const unscaledArea = Math.max(0.5, req.surfaceAreaCm2);
-        const curUnscaled = computePlasticProfile(
-          unscaledVol,
-          unscaledArea,
-          infillPct,
-          infillPatternSpec,
-          wallLoops,
-          req.supports
-        );
-        const baseUnscaled = computePlasticProfile(
-          unscaledVol,
-          unscaledArea,
-          baseInfillPct,
-          basePatternSpec,
-          baseWallLoops,
-          baseSupports
-        );
-        directPlasticRatio = Math.max(
-          0.35,
-          Math.min(4.0, curUnscaled.plasticCm3 / Math.max(0.05, baseUnscaled.plasticCm3))
-        );
-        const layerSpeedRatio = Math.pow(baseLayerH / layerHeight, 0.72);
-        directExtrusionTimeRatio = Math.max(
-          0.3,
-          Math.min(
-            6.0,
-            directPlasticRatio *
-              layerSpeedRatio *
-              (curUnscaled.patternTimeMul / baseUnscaled.patternTimeMul) *
-              (curUnscaled.supTimeMul / baseUnscaled.supTimeMul)
-          )
-        );
-      } else {
-        // MakerWorld link mode (no 3D mesh): use representative medium part (~50 cm³ / 110 cm²)
-        const curRep = computePlasticProfile(
-          50,
-          110,
-          infillPct,
-          infillPatternSpec,
-          wallLoops,
-          req.supports
-        );
-        const baseRep = computePlasticProfile(
-          50,
-          110,
-          baseInfillPct,
-          basePatternSpec,
-          baseWallLoops,
-          baseSupports
-        );
-        directPlasticRatio = Math.max(
-          0.4,
-          Math.min(3.5, curRep.plasticCm3 / Math.max(0.05, baseRep.plasticCm3))
-        );
-        const layerSpeedRatio = Math.pow(baseLayerH / layerHeight, 0.72);
-        directExtrusionTimeRatio = Math.max(
-          0.35,
-          Math.min(
-            5.0,
-            directPlasticRatio *
-              layerSpeedRatio *
-              (curRep.patternTimeMul / baseRep.patternTimeMul) *
-              (curRep.supTimeMul / baseRep.supTimeMul)
-          )
-        );
-      }
+      const hasRawMesh = req.volumeCm3 > 0 && req.surfaceAreaCm2 > 0;
+      const refVol = hasRawMesh ? Math.max(0.05, req.volumeCm3) : 50;
+      const refArea = hasRawMesh ? Math.max(0.5, req.surfaceAreaCm2) : 110;
+      const refHeight = hasRawMesh && req.dimensionsMm.z > 0 ? req.dimensionsMm.z : 50;
+
+      const curUnscaled = estimateBambuA1Profile({
+        volumeCm3: refVol,
+        surfaceAreaCm2: refArea,
+        heightMm: refHeight,
+        layerHeightMm: layerHeight,
+        infillPercent: infillPct,
+        infillPattern: infillPatternSpec,
+        wallLoops,
+        supports: req.supports,
+        maxVolumetricFlowMm3PerSec: pricing.volumetricFlowMm3PerSec,
+      });
+      const baseUnscaled = estimateBambuA1Profile({
+        volumeCm3: refVol,
+        surfaceAreaCm2: refArea,
+        heightMm: refHeight,
+        layerHeightMm: baseLayerH,
+        infillPercent: baseInfillPct,
+        infillPattern: basePatternSpec,
+        wallLoops: baseWallLoops,
+        supports: baseSupports,
+        maxVolumetricFlowMm3PerSec: pricing.volumetricFlowMm3PerSec,
+      });
+
+      directPlasticRatio = Math.max(
+        0.35,
+        Math.min(4.0, curUnscaled.plasticCm3 / Math.max(0.05, baseUnscaled.plasticCm3))
+      );
+      directExtrusionTimeRatio = Math.max(
+        0.3,
+        Math.min(
+          6.0,
+          curUnscaled.rawExtrusionSeconds / Math.max(1, baseUnscaled.rawExtrusionSeconds)
+        )
+      );
     }
   }
 
@@ -1483,6 +1780,15 @@ export function calculateServerQuote(
     Math.min(2.5, Number(pricing.amsFlushMultiplier ?? 1.0) || 1.0)
   );
 
+  const flushRateMm3PerSec = computeBambuA1FlushRateMm3PerSec(pricing.volumetricFlowMm3PerSec);
+  // Official Bambu A1 mechanical cycle: unload (29s) + load (25s) + cut/wipe/M400 S3 (7s) = 61s,
+  // scaled proportionally if admin customizes pricing.amsSwapSeconds away from 75s default.
+  const baseMechSwapSec =
+    (BAMBU_A1_KINEMATICS.unloadFilamentSeconds +
+      BAMBU_A1_KINEMATICS.loadFilamentSeconds +
+      BAMBU_A1_KINEMATICS.cutWipeSeconds) *
+    (Math.max(20, pricing.amsSwapSeconds || 75) / 75);
+
   for (const tr of baselineTransitions) {
     const factor = flushFactor(tr.from.colorHex, tr.to.colorHex);
     const grams = pricing.amsPurgeGramsPerSwap * factor * flushMultiplier;
@@ -1491,9 +1797,9 @@ export function calculateServerQuote(
       (rawPurgePerPlateById.get(tr.to.id) || 0) + grams * tr.count
     );
     swapInCountById.set(tr.to.id, (swapInCountById.get(tr.to.id) || 0) + tr.count);
-    // Mechanical swap cycle (~65%) + color- & multiplier-dependent nozzle flush time (~35% × factor × flushMultiplier)
-    rawSwapSecondsPerPlate +=
-      pricing.amsSwapSeconds * (0.65 + 0.35 * factor * flushMultiplier) * tr.count;
+    const flushMm3 = (grams / Math.max(0.8, tr.to.densityGPerCm3 || avgDensity)) * 1000;
+    const flushExtrudeSec = flushMm3 / flushRateMm3PerSec;
+    rawSwapSecondsPerPlate += (baseMechSwapSec + flushExtrudeSec) * tr.count;
   }
   if (needsPrimeTower && effectivePrimeTowerGramsPerPlate > 0) {
     const towerShare = effectivePrimeTowerGramsPerPlate / activeColors.length;
@@ -1726,43 +2032,66 @@ export function calculateServerQuote(
     }
   }
 
-  // Print time estimation
-  // Real Bambu Lab A1 average volumetric throughput across walls, infill, travels & retractions
-  // is ~48% of peak volumetric flow (~8.6 mm³/s at 0.20 mm ≈ 38 g/hr PLA).
-  const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
-  const supportTimeFactor = currentProfile.supTimeMul;
-  const patternTimeFactor = currentProfile.patternTimeMul;
-  const effectiveFlowMm3PerSec = Math.max(
-    1.5,
-    pricing.volumetricFlowMm3PerSec * 0.48 * layerFactor
+  // Print time estimation (Bambu Studio A1 kinematic + exact plate_*.gcode model)
+  // Prime tower prints at `prime_tower_max_speed = 90 mm/s` with 35 mm runs & line ironing overhead
+  const primeTowerEffSpeedMmS = trapezoidalEffectiveSpeed(
+    Math.min(
+      BAMBU_A1_KINEMATICS.primeTowerMaxSpeedMmS,
+      pricing.volumetricFlowMm3PerSec / (0.42 * layerHeight)
+    ),
+    BAMBU_A1_KINEMATICS.defaultAccelMmS2,
+    BAMBU_A1_KINEMATICS.jerkXyMmS,
+    BAMBU_A1_LIMITS.primeTowerWidthMm * 0.65
   );
-  // Prime tower extrusion time (per plate)
+  const primeTowerFlowMm3PerSec = Math.max(
+    1.5,
+    primeTowerEffSpeedMmS * 0.42 * layerHeight * 0.78
+  );
   const primeTowerSecondsPerPlate =
     effectivePrimeTowerGramsPerPlate > 0
-      ? ((effectivePrimeTowerGramsPerPlate / avgDensity) * 1000) / effectiveFlowMm3PerSec
+      ? ((effectivePrimeTowerGramsPerPlate / avgDensity) * 1000) / primeTowerFlowMm3PerSec
       : 0;
-  // Physical 3D mesh extrusion time for 1 copy (used for mesh mode and direct-metrics cross-check)
-  const meshExtrusionOneCopySeconds = hasMeshGeometry
-    ? ((singlePartPlasticCm3 * 1000) / effectiveFlowMm3PerSec) *
-      supportTimeFactor *
-      patternTimeFactor
+
+  // Physical 3D mesh uncooled extrusion + travel/retraction time for 1 copy
+  const meshRawExtrusionOneCopySeconds = hasMeshGeometry
+    ? currentProfile.rawExtrusionSeconds
     : 0;
-  const meshExtrusionOneCopyHours = meshExtrusionOneCopySeconds / 3600;
-  // Bambu PLA minimum layer cooling floor (~6 s/layer): shared across all copies on the same plate
-  const totalLayersForCooling =
-    scaledDimensionsMm.z > 0 ? Math.max(1, Math.ceil(scaledDimensionsMm.z / layerHeight)) : 0;
-  const minCoolingFloorSecondsPerPlate = totalLayersForCooling * 6;
+  const totalLayersForCooling = hasMeshGeometry
+    ? currentProfile.totalLayers
+    : scaledDimensionsMm.z > 0
+    ? Math.max(1, Math.ceil(scaledDimensionsMm.z / layerHeight))
+    : 0;
+  const meshCooledOneCopySeconds = hasMeshGeometry
+    ? applyBambuCoolingFloorSeconds(meshRawExtrusionOneCopySeconds, totalLayersForCooling)
+    : 0;
+  const meshExtrusionOneCopyHours = meshCooledOneCopySeconds / 3600;
+  const minCoolingFloorSecondsPerPlate =
+    totalLayersForCooling * BAMBU_A1_KINEMATICS.slowDownLayerTimeSeconds;
 
   let estimatedPrintHours: number;
   if (useDirectMetrics) {
-    // Sliced time already contains one heat-up/leveling overhead per ORIGINAL plate.
-    const overheadHours = pricing.heatupMinutes / 60;
+    // Prefer exact startup prepare time (`total - model printing time`) parsed from plate_*.gcode
+    const exactPrepareHoursPerPlate =
+      !isConsolidatedMerge &&
+      direct!.slicerPrepareSeconds &&
+      direct!.slicerPrepareSeconds > 0
+        ? direct!.slicerPrepareSeconds / originalPlates / 3600
+        : pricing.heatupMinutes / 60;
+    const overheadHours = Math.max(0.03, Math.min(0.45, exactPrepareHoursPerPlate));
     const pureJobHours = Math.max(
       0.05,
       direct!.printHours - originalPlates * overheadHours
     );
     const directScaleTimeRatio =
-      (Math.abs(scale - 1) > 0.005 ? Math.pow(scale, 2.4) : 1) * directExtrusionTimeRatio;
+      (Math.abs(scale - 1) > 0.005 ? Math.pow(scale, 2.35) : 1) * directExtrusionTimeRatio;
+
+    // Exact swap + flush + prime tower time measured directly from plate_*.gcode when present
+    const gcodeSwapAndTowerSeconds =
+      !isConsolidatedMerge &&
+      direct!.slicerSwapAndFlushSeconds &&
+      direct!.slicerSwapAndFlushSeconds > 0
+        ? direct!.slicerSwapAndFlushSeconds + (direct!.slicerPrimeTowerSeconds || 0)
+        : 0;
 
     if (slicerExactAddMergePurge) {
       // Consolidated multi-plate job: extra swaps & prime tower added per resulting plate
@@ -1781,34 +2110,41 @@ export function calculateServerQuote(
       //  1) Same-plate copies share swaps & prime tower (only extrusion scales by quantity)
       //  2) Infill %, infill pattern, walls, layer height & scale adjustments only scale model extrusion!
       const swapBasedOneJobHours =
-        ((rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) * originalPlates) / 3600;
-      // Only bypass the physics cross-check when we have EXACT G-code swaps (not partial paint_color)
+        gcodeSwapAndTowerSeconds > 0
+          ? gcodeSwapAndTowerSeconds / 3600
+          : ((rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) * originalPlates) / 3600;
+      // Only bypass the physics cross-check when we have EXACT G-code measurements (not partial paint_color)
       const hasExactGcodeSwaps = Boolean(
-        direct!.hasExactGcode && direct!.slicerSwapCount && direct!.slicerSwapCount > 0
+        gcodeSwapAndTowerSeconds > 0 ||
+          (direct!.hasExactGcode && direct!.slicerSwapCount && direct!.slicerSwapCount > 0)
       );
       // Baseline (unadjusted) 1-copy model extrusion time for splitting pureJobHours
       const baselineNetModelGrams =
         totalModelGrams / (quantity * wasteMultiplier * Math.max(0.1, directModelVolumeScale));
       const baseMeshExtrusionHours =
-        directScaleTimeRatio > 0 ? meshExtrusionOneCopyHours / directScaleTimeRatio : meshExtrusionOneCopyHours;
+        directScaleTimeRatio > 0
+          ? meshExtrusionOneCopyHours / directScaleTimeRatio
+          : meshExtrusionOneCopyHours;
+      const representativeFlowMm3PerSec = hasMeshGeometry
+        ? currentProfile.avgVolumetricFlowMm3PerSec
+        : Math.max(2.0, pricing.volumetricFlowMm3PerSec * 0.38 * Math.pow(layerHeight / 0.2, 0.72));
       const baseGramExtrusionHours =
         baselineNetModelGrams > 0
-          ? (((baselineNetModelGrams / avgDensity) * 1000) / effectiveFlowMm3PerSec / 3600) *
-            supportTimeFactor
+          ? ((baselineNetModelGrams / avgDensity) * 1000) / representativeFlowMm3PerSec / 3600
           : 0;
-      // Multicolor parts add ~15% internal color-boundary walls & extra retractions
+      // Multicolor parts add ~12% internal color-boundary walls & extra retractions
       const estBaseExtrusionHours =
         (hasMeshGeometry
           ? Math.max(baseMeshExtrusionHours, baseGramExtrusionHours * 0.85)
-          : baseGramExtrusionHours) * 1.15;
+          : baseGramExtrusionHours) * 1.12;
 
       let embeddedOneJobHours: number;
       if (hasExactGcodeSwaps) {
-        embeddedOneJobHours = Math.min(pureJobHours * 0.85, swapBasedOneJobHours);
+        embeddedOneJobHours = Math.min(pureJobHours * 0.9, swapBasedOneJobHours);
       } else if (estBaseExtrusionHours > 0) {
         const impliedSwapHours = Math.max(0, pureJobHours - estBaseExtrusionHours);
         embeddedOneJobHours = Math.min(
-          pureJobHours * 0.84,
+          pureJobHours * 0.86,
           Math.max(swapBasedOneJobHours, impliedSwapHours)
         );
       } else {
@@ -1818,29 +2154,30 @@ export function calculateServerQuote(
       const pureExtrusionOneCopyHours =
         Math.max(0.05, pureJobHours - embeddedOneJobHours) * directScaleTimeRatio;
       const perPlateSwapAndTowerHours = embeddedOneJobHours / originalPlates;
-      // Inter-object travel & retraction overhead (~5% max) when multiple copies share a plate
-      const copiesOnFirstPlate = Math.min(quantity, copiesPerPlate);
-      const multiCopyTravelFactor =
-        copiesOnFirstPlate > 1
-          ? 1 + 0.05 * Math.min(1, (copiesOnFirstPlate - 1) / 6)
-          : 1;
+      // Physical inter-object travel + retract jump on A1 (700 mm/s travel + retract/Z-hop ≈ 0.35 s per extra copy/layer)
+      const interCopyLayers = totalLayersForCooling > 0 ? totalLayersForCooling : 200;
+      const extraCopiesTotal = Math.max(0, quantity - batchPlates);
+      const interCopyTravelHours = (extraCopiesTotal * interCopyLayers * 0.35) / 3600;
       estimatedPrintHours = roundTwoDecimals(
         Math.max(
           0.1,
-          pureExtrusionOneCopyHours * quantity * controlTimeMultiplier * multiCopyTravelFactor +
+          pureExtrusionOneCopyHours * quantity * controlTimeMultiplier +
+            interCopyTravelHours +
             perPlateSwapAndTowerHours * batchPlates +
             batchPlates * overheadHours
         )
       );
     } else if (!isMulticolor && savedPurgePlates > 0 && hasMeshGeometry) {
-      // Single-color same-plate batch: if 1 copy was slowed down by minimum-layer cooling time,
+      // Single-color same-plate batch: if 1 copy was slowed down by Bambu's 6 s/layer cooling floor,
       // batching copies on 1 plate removes that per-copy cooling wait!
       const minCoolingHours = minCoolingFloorSecondsPerPlate / 3600;
-      const baseMeshH =
-        directScaleTimeRatio > 0 ? meshExtrusionOneCopyHours / directScaleTimeRatio : meshExtrusionOneCopyHours;
+      const baseRawMeshH =
+        directScaleTimeRatio > 0
+          ? meshRawExtrusionOneCopySeconds / 3600 / directScaleTimeRatio
+          : meshRawExtrusionOneCopySeconds / 3600;
       const coolingWaitOneCopy =
-        minCoolingHours > baseMeshH * 1.1 && pureJobHours > baseMeshH * 1.25
-          ? Math.min(pureJobHours - baseMeshH, minCoolingHours - baseMeshH)
+        minCoolingHours > baseRawMeshH * 1.1 && pureJobHours > baseRawMeshH * 1.2
+          ? Math.min(pureJobHours - baseRawMeshH, minCoolingHours - baseRawMeshH)
           : 0;
       const realExtrusionOneCopy =
         Math.max(0.03, pureJobHours - coolingWaitOneCopy) * directScaleTimeRatio;
@@ -1849,10 +2186,12 @@ export function calculateServerQuote(
       for (let p = 0; p < batchPlates; p++) {
         const copiesHere = Math.min(copiesPerPlate, remaining);
         remaining -= copiesHere;
-        totalExtrusionHours += Math.max(
-          realExtrusionOneCopy * copiesHere * controlTimeMultiplier,
-          minCoolingHours
-        );
+        const interCopyTravelSec =
+          copiesHere > 1 ? (copiesHere - 1) * totalLayersForCooling * 0.35 : 0;
+        const plateRawSec =
+          realExtrusionOneCopy * copiesHere * controlTimeMultiplier * 3600 + interCopyTravelSec;
+        totalExtrusionHours +=
+          applyBambuCoolingFloorSeconds(plateRawSec, totalLayersForCooling) / 3600;
       }
       estimatedPrintHours = roundTwoDecimals(
         Math.max(0.1, totalExtrusionHours + batchPlates * overheadHours)
@@ -1867,18 +2206,23 @@ export function calculateServerQuote(
       );
     }
   } else {
-    // Mesh mode: apply per-plate cooling floor so tiny tall parts don't multiply cooling wait by quantity
+    // Mesh mode: Bambu A1 multi-feature kinematics + plate-level 6 s/layer cooling floor
     let extrusionSeconds = 0;
     let remaining = quantity;
-    const singleCopySeconds = meshExtrusionOneCopySeconds * controlTimeMultiplier;
+    // Multicolor parts have extra internal color-boundary walls & retractions (~10%)
+    const multicolorWallFactor = isMulticolor ? 1.1 : 1.0;
+    const singleCopyRawSeconds =
+      meshRawExtrusionOneCopySeconds * controlTimeMultiplier * multicolorWallFactor;
     for (let p = 0; p < batchPlates; p++) {
       const copiesHere = Math.min(copiesPerPlate, remaining);
       remaining -= copiesHere;
-      const plateExtrusion = singleCopySeconds * copiesHere;
+      const interCopyTravelSec =
+        copiesHere > 1 ? (copiesHere - 1) * totalLayersForCooling * 0.35 : 0;
+      const plateRawSec = singleCopyRawSeconds * copiesHere + interCopyTravelSec;
       extrusionSeconds +=
-        !isMulticolor && minCoolingFloorSecondsPerPlate > 0
-          ? Math.max(plateExtrusion, minCoolingFloorSecondsPerPlate)
-          : plateExtrusion;
+        !isMulticolor && totalLayersForCooling > 0
+          ? applyBambuCoolingFloorSeconds(plateRawSec, totalLayersForCooling)
+          : plateRawSec;
     }
     const swapSecondsTotal = rawSwapSecondsPerPlate * batchPlates;
     const primeTowerSecondsTotal = primeTowerSecondsPerPlate * batchPlates;

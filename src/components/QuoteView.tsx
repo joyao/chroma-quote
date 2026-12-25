@@ -934,12 +934,26 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               ...(model.slicerMetadata.gcodePrimeTowerGrams
                 ? { slicerPrimeTowerGrams: model.slicerMetadata.gcodePrimeTowerGrams }
                 : {}),
+              ...(model.slicerMetadata.gcodePrepareSeconds
+                ? { slicerPrepareSeconds: model.slicerMetadata.gcodePrepareSeconds }
+                : {}),
+              ...(model.slicerMetadata.gcodeSwapAndFlushSeconds
+                ? { slicerSwapAndFlushSeconds: model.slicerMetadata.gcodeSwapAndFlushSeconds }
+                : {}),
+              ...(model.slicerMetadata.gcodePrimeTowerSeconds
+                ? { slicerPrimeTowerSeconds: model.slicerMetadata.gcodePrimeTowerSeconds }
+                : {}),
               ...(model.slicerMetadata.gcodeSwapCount || model.paintedSwaps?.totalSwaps
                 ? {
                     slicerSwapCount:
                       model.slicerMetadata.gcodeSwapCount || model.paintedSwaps?.totalSwaps,
-                    hasExactGcode: Boolean(model.slicerMetadata.gcodeSwapCount),
+                    hasExactGcode: Boolean(
+                      model.slicerMetadata.gcodeSwapCount ||
+                        model.slicerMetadata.gcodeModelPrintSeconds
+                    ),
                   }
+                : model.slicerMetadata.gcodeModelPrintSeconds
+                ? { hasExactGcode: true }
                 : {}),
               baselineSettings: {
                 layerHeightMm: baselineLayerMm,

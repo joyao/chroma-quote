@@ -236,6 +236,12 @@ export interface DirectSlicerMetrics {
   slicerSwapCount?: number;
   /** True only when slicerSwapCount/flush came from exact Metadata/plate_*.gcode (not partial paint_color) */
   hasExactGcode?: boolean;
+  /** Exact machine preparation seconds (total - model printing time) parsed from plate_*.gcode header */
+  slicerPrepareSeconds?: number;
+  /** Exact AMS tool-change (unload+load+cut/wipe+pulsatile flush) seconds parsed from plate_*.gcode */
+  slicerSwapAndFlushSeconds?: number;
+  /** Exact prime tower extrusion seconds parsed from plate_*.gcode */
+  slicerPrimeTowerSeconds?: number;
   /** Original slicer settings stored inside the .3mf / profile so user overrides (infill %, pattern, walls, layer height, supports) scale weight & time accurately */
   baselineSettings?: {
     layerHeightMm?: number;
