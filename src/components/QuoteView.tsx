@@ -3170,7 +3170,10 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   <table className="breakdown-table">
                     <tbody>
                       <tr>
-                        <td>{t.materialCost}</td>
+                        <td>
+                          {t.materialCost}
+                          {quote.modelWeightGrams > 0 ? ` (${quote.modelWeightGrams}g)` : ''}
+                        </td>
                         <td>{formatTwd(quote.breakdown.materialCostTwd)}</td>
                       </tr>
                       {(quote.breakdown.purgeWasteCostTwd > 0 || quote.purgeWeightGrams > 0) && (

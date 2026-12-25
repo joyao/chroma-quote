@@ -189,8 +189,8 @@ export function flushFactor(fromHex: string, toHex: string): number {
   const [r1, g1, b1] = hexToRgb01(fromHex);
   const [r2, g2, b2] = hexToRgb01(toHex);
   const colorDist = Math.sqrt((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) / Math.sqrt(3);
-  const factor = 0.35 + 1.55 * Math.max(0, lumTo - lumFrom) + 0.35 * colorDist;
-  return Math.max(0.3, Math.min(2.2, factor));
+  const factor = 0.3 + 1.15 * Math.max(0, lumTo - lumFrom) + 0.25 * colorDist;
+  return Math.max(0.25, Math.min(1.75, factor));
 }
 
 /**
@@ -1315,22 +1315,45 @@ export function calculateServerQuote(
   const singleJobDirectGrams = useDirectMetrics ? Math.max(0.5, direct!.weightGrams) : 0;
 
   // Cross-check embedded 1-job purge against:
-  //  1) exact plate_*.gcode flush + prime tower grams (when present)
-  //  2) 3D mesh physical plastic weight (excess weight in a multicolor .3mf is flush + tower)
+  //  1) exact plate_*.gcode flush + prime tower grams (highest authority)
+  //  2) known swap transitions / swap count (paint_color, part Z-overlap, or explicit layer split)
+  //  3) conservative mesh excess only when no exact G-code or transition data exists
   const rawPurgePerPlateSum = Array.from(rawPurgePerPlateById.values()).reduce((s, g) => s + g, 0);
   const rawPurgeOneJob = rawPurgePerPlateSum * originalPlates;
+  const hasKnownPurgeTransitions =
+    Boolean(useDirectMetrics && direct!.slicerSwapCount && direct!.slicerSwapCount > 0) ||
+    providedTransitions.length > 0;
+  // Account for supports, top/bottom solid shells & brim (~1.55× rough shell+infill estimate)
   const meshImpliedOneJobPurge =
-    useDirectMetrics && !isConsolidatedMerge && isMulticolor && hasMeshGeometry
-      ? Math.max(0, singleJobDirectGrams - meshModelGramsOneCopy * 1.2)
+    useDirectMetrics &&
+    !isConsolidatedMerge &&
+    isMulticolor &&
+    hasMeshGeometry &&
+    !hasKnownPurgeTransitions
+      ? Math.max(0, singleJobDirectGrams - meshModelGramsOneCopy * 1.55)
       : 0;
 
-  // Scale factor to align per-color purge shares with exact gcode / mesh-implied purge total
+  // Scale factor to align per-color purge shares with exact gcode / swap-based purge total
   let slicerPurgeScale = 1;
   if (slicerExactCarveOut && rawPurgeOneJob > 0) {
-    const targetOneJobPurge =
-      gcodeOneJobPurge > 0
-        ? Math.min(singleJobDirectGrams * 0.9, gcodeOneJobPurge)
-        : Math.min(singleJobDirectGrams * 0.88, Math.max(rawPurgeOneJob, meshImpliedOneJobPurge));
+    let targetOneJobPurge: number;
+    if (gcodeOneJobPurge > 0) {
+      // Exact flush + tower parsed directly from plate_*.gcode
+      targetOneJobPurge = Math.min(singleJobDirectGrams * 0.85, gcodeOneJobPurge);
+    } else if (hasKnownPurgeTransitions) {
+      // No G-code flush bytes: keep estimated purge <= 45% of sliced weight so model weight isn't starved
+      targetOneJobPurge = Math.min(singleJobDirectGrams * 0.45, rawPurgeOneJob);
+    } else {
+      const conservativeMeshPurge = Math.min(
+        singleJobDirectGrams * 0.45,
+        rawPurgeOneJob * 1.8,
+        meshImpliedOneJobPurge
+      );
+      targetOneJobPurge = Math.min(
+        singleJobDirectGrams * 0.45,
+        Math.max(rawPurgeOneJob, conservativeMeshPurge)
+      );
+    }
     slicerPurgeScale = targetOneJobPurge / rawPurgeOneJob;
   }
 
@@ -1339,10 +1362,7 @@ export function calculateServerQuote(
   let mwPurgeScale = 1;
   let mwSingleCopyModelGrams = singleJobDirectGrams;
   if (useDirectMetrics && !useSlicerExact) {
-    const targetOneJobPurge = Math.min(
-      singleJobDirectGrams * 0.88,
-      Math.max(rawPurgeOneJob, meshImpliedOneJobPurge)
-    );
+    const targetOneJobPurge = Math.min(singleJobDirectGrams * 0.45, rawPurgeOneJob);
     if (rawPurgeOneJob > 0) {
       mwPurgeScale = targetOneJobPurge / rawPurgeOneJob;
     }
@@ -1351,6 +1371,7 @@ export function calculateServerQuote(
   }
 
   const wasteMultiplier = 1 + Math.max(0, pricing.wasteFactorPercent) / 100;
+  const directModelVolumeScale = Math.abs(scale - 1) > 0.005 ? scale * scale * scale : 1;
 
   let totalModelGrams = 0;
   let totalPurgeGrams = 0;
@@ -1371,24 +1392,25 @@ export function calculateServerQuote(
           rawPurgeOneJob > 0
             ? (rawPurgePerPlateById.get(filament.id) || 0) * slicerPurgeScale
             : (Math.max(gcodeOneJobPurge, meshImpliedOneJobPurge) * share) / originalPlates;
+        const maxPurgeRatio = gcodeOneJobPurge > 0 ? 0.9 : 0.65;
         const embeddedPerPlate = Math.min(
-          (slotOneCopyGrams * 0.9) / originalPlates,
+          (slotOneCopyGrams * maxPurgeRatio) / originalPlates,
           estPurgePerPlate
         );
         const netModelOneCopy = Math.max(0, slotOneCopyGrams - embeddedPerPlate * originalPlates);
-        modelGrams = netModelOneCopy * quantity;
+        modelGrams = netModelOneCopy * directModelVolumeScale * quantity;
         purgeGrams = embeddedPerPlate * batchPlates;
       } else if (slicerExactAddMergePurge) {
         // Original plates were separate; merging onto fewer plates adds new By-Layer swaps per plate
-        modelGrams = slotOneCopyGrams * quantity;
+        modelGrams = slotOneCopyGrams * directModelVolumeScale * quantity;
         purgeGrams = (rawPurgePerPlateById.get(filament.id) || 0) * batchPlates;
       } else {
         // 1 copy (or 1 copy/plate): keep 100% exact sliced used_g (flush + tower already inside)
-        modelGrams = slotOneCopyGrams * quantity;
+        modelGrams = slotOneCopyGrams * directModelVolumeScale * quantity;
         purgeGrams = 0;
       }
     } else if (useDirectMetrics) {
-      modelGrams = mwSingleCopyModelGrams * share * quantity;
+      modelGrams = mwSingleCopyModelGrams * share * directModelVolumeScale * quantity;
       purgeGrams = (rawPurgePerPlateById.get(filament.id) || 0) * mwPurgeScale * batchPlates;
     } else {
       modelGrams = singlePartPlasticCm3 * share * filament.densityGPerCm3 * quantity;

@@ -354,6 +354,12 @@ function finalizeGeometry(
           : {}),
       };
     });
+    // Mirrored .3mf parts have negative signed volume and can cancel out positive halves;
+    // summing each component's unsigned volume avoids severe underestimation.
+    const compVolumeSum = builtComponents.reduce((sum, c) => sum + c.volumeCm3, 0);
+    if (Number.isFinite(compVolumeSum) && compVolumeSum > volumeCm3) {
+      volumeCm3 = compVolumeSum;
+    }
   }
 
   const detectedOnly = Boolean(options?.detectedOnly);
