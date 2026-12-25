@@ -105,60 +105,93 @@ export const PlateLayoutMiniMap: React.FC<PlateLayoutMiniMapProps> = ({
             </pattern>
           </defs>
 
-          {/* Build plate base */}
+          {/* Outer 256×256 steel plate (shaded keep-out border around printable zone) */}
           <rect
             x={pad}
             y={pad}
             width={layout.bedX}
             height={layout.bedY}
-            rx={5}
-            fill="#f7f6f2"
-            stroke="#bdb8ae"
-            strokeWidth={1.6}
+            rx={6}
+            fill="#e5e1d8"
+            stroke="#9f9a8f"
+            strokeWidth={1.8}
           />
 
-          {/* Subtle bed grid */}
-          {gridLines.map((g) => (
-            <React.Fragment key={g}>
-              <line
-                x1={pad + g}
-                y1={pad}
-                x2={pad + g}
-                y2={pad + layout.bedY}
-                stroke="#e7e4dc"
-                strokeWidth={0.8}
-              />
-              <line
-                x1={pad}
-                y1={pad + g}
-                x2={pad + layout.bedX}
-                y2={pad + g}
-                stroke="#e7e4dc"
-                strokeWidth={0.8}
-              />
-            </React.Fragment>
-          ))}
-
-          {/* Usable margin boundary */}
+          {/* Inner safe printable area (inset 5 mm sides/back, 8 mm front purge strip) */}
           <rect
             x={pad + layout.marginMm}
             y={pad + layout.marginMm}
-            width={layout.bedX - layout.marginMm * 2}
-            height={layout.bedY - layout.marginMm * 2}
-            fill="none"
-            stroke="#d6d3cb"
-            strokeWidth={0.8}
-            strokeDasharray="3 3"
+            width={Math.max(1, layout.bedX - layout.marginMm * 2)}
+            height={Math.max(1, layout.bedY - layout.marginMm - layout.frontMarginMm)}
+            rx={2.5}
+            fill="#faf9f5"
+            stroke="#8f8a7f"
+            strokeWidth={1.1}
+            strokeDasharray="4 3"
+          />
+
+          {/* Subtle bed grid clipped inside printable zone */}
+          {gridLines.map((g) => (
+            <React.Fragment key={g}>
+              {g > layout.marginMm && g < layout.bedX - layout.marginMm && (
+                <line
+                  x1={pad + g}
+                  y1={pad + layout.marginMm}
+                  x2={pad + g}
+                  y2={pad + layout.bedY - layout.frontMarginMm}
+                  stroke="#ece9e1"
+                  strokeWidth={0.8}
+                />
+              )}
+              {g > layout.marginMm && g < layout.bedY - layout.frontMarginMm && (
+                <line
+                  x1={pad + layout.marginMm}
+                  y1={pad + g}
+                  x2={pad + layout.bedX - layout.marginMm}
+                  y2={pad + g}
+                  stroke="#ece9e1"
+                  strokeWidth={0.8}
+                />
+              )}
+            </React.Fragment>
+          ))}
+
+          {/* Bed center crosshair (Bambu A1 Auto-Arrange anchor) */}
+          <g stroke="#c7c2b6" strokeWidth={1}>
+            <line
+              x1={pad + layout.bedX / 2 - 5}
+              y1={pad + layout.bedY / 2}
+              x2={pad + layout.bedX / 2 + 5}
+              y2={pad + layout.bedY / 2}
+            />
+            <line
+              x1={pad + layout.bedX / 2}
+              y1={pad + layout.bedY / 2 - 5}
+              x2={pad + layout.bedX / 2}
+              y2={pad + layout.bedY / 2 + 5}
+            />
+          </g>
+
+          {/* Front A1 startup prime / flow-calibration line inside the front keep-out strip */}
+          <line
+            x1={pad + 26}
+            y1={pad + layout.bedY - layout.frontMarginMm / 2}
+            x2={pad + layout.bedX - 26}
+            y2={pad + layout.bedY - layout.frontMarginMm / 2}
+            stroke="#c26a3d"
+            strokeOpacity={0.75}
+            strokeWidth={2}
+            strokeLinecap="round"
           />
 
           {/* By-Object toolhead clearance halos (half of 73mm = 36.5mm around each object) */}
           {isByObject &&
             layout.placed.map((item, idx) => {
               const halo = layout.gapMm / 2;
-              const rx = Math.max(pad, pad + item.x - halo);
-              const ry = Math.max(pad, toSvgY(item.y + item.d + halo, 0));
-              const rx2 = Math.min(pad + layout.bedX, pad + item.x + item.w + halo);
-              const ry2 = Math.min(pad + layout.bedY, toSvgY(item.y - halo, 0));
+              const rx = Math.max(pad + layout.marginMm, pad + item.x - halo);
+              const ry = Math.max(pad + layout.marginMm, toSvgY(item.y + item.d + halo, 0));
+              const rx2 = Math.min(pad + layout.bedX - layout.marginMm, pad + item.x + item.w + halo);
+              const ry2 = Math.min(pad + layout.bedY - layout.frontMarginMm, toSvgY(item.y - halo, 0));
               return (
                 <rect
                   key={`halo-${idx}`}
@@ -245,7 +278,7 @@ export const PlateLayoutMiniMap: React.FC<PlateLayoutMiniMapProps> = ({
             fontWeight={600}
             fill="#78756e"
           >
-            {locale === 'zh-TW' ? '▲ 盤面前側（列印頭歸位側）' : '▲ Front of Build Plate'}
+            {locale === 'zh-TW' ? '▲ 盤面前側（含開機前緣校準線）' : '▲ Front Edge (A1 Purge Line)'}
           </text>
         </svg>
 
@@ -280,6 +313,18 @@ export const PlateLayoutMiniMap: React.FC<PlateLayoutMiniMapProps> = ({
             </div>
           )}
 
+          <div className="plate-legend-row">
+            <span
+              className="plate-legend-dot"
+              style={{ background: '#e5e1d8', border: '1.5px dashed #8f8a7f' }}
+            />
+            <span>
+              {locale === 'zh-TW'
+                ? `安全邊界：側／後 ${layout.marginMm} mm、前緣校準區 ${layout.frontMarginMm} mm（置中排盤）`
+                : `Safe border: ${layout.marginMm} mm sides/back, ${layout.frontMarginMm} mm front purge strip (centered)`}
+            </span>
+          </div>
+
           <div className="plate-legend-row" style={{ color: 'var(--ink-muted)' }}>
             <span>
               {isByObject
@@ -287,8 +332,8 @@ export const PlateLayoutMiniMap: React.FC<PlateLayoutMiniMapProps> = ({
                   ? `逐件安全間距 ${layout.gapMm} mm${layout.rodHeightRestricted ? '・高度 > 25 mm 限單橫排' : '・無擦拭塔'}`
                   : `By Object ${layout.gapMm} mm clearance${layout.rodHeightRestricted ? ' · >25 mm tall (1/row)' : ' · no tower'}`
                 : locale === 'zh-TW'
-                ? `逐層間距 ${layout.gapMm} mm（含自動旋轉 0°/90° 排法）`
-                : `By Layer ${layout.gapMm} mm gap (0°/90° auto-rotate)`}
+                ? `逐層物件間距 ${layout.gapMm} mm（自動 0°/90° 旋轉）`
+                : `By Layer ${layout.gapMm} mm spacing (0°/90° auto-rotate)`}
             </span>
           </div>
         </div>

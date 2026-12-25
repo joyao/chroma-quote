@@ -156,8 +156,10 @@ function relativeLuminance(hex: string): number {
  * Sources: Bambu Studio `Bambu Lab A1 0.4 nozzle.json` and `0.20mm Standard @BBL` process profile.
  */
 export const BAMBU_A1_LIMITS = {
-  /** Edge margin per side of the 256×256 bed (usable = 252×252 mm) */
-  bedEdgeMarginMm: 2,
+  /** Safe edge margin on left/right/back of the 256×256 bed (mm) */
+  bedEdgeMarginMm: 5,
+  /** Front keep-out strip on Bambu Lab A1 for the startup prime/flow-calibration line (mm) */
+  bedFrontMarginMm: 8,
   /** Default Auto-Arrange object spacing in By Layer mode (Bambu default ≈ 3.81–4 mm) */
   byLayerSpacingMm: 4,
   /** Extra XY spacing when supports/brim are enabled */
@@ -277,7 +279,10 @@ export function calculateCopiesPerPlate(
   if (!fitsBedRaw) return 1;
 
   const usableX = Math.max(1, bedMm.x - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
-  const usableY = Math.max(1, bedMm.y - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
+  const usableY = Math.max(
+    1,
+    bedMm.y - BAMBU_A1_LIMITS.bedFrontMarginMm - BAMBU_A1_LIMITS.bedEdgeMarginMm
+  );
 
   const orientations: Array<[number, number]> =
     Math.abs(fx - fy) < 0.01 ? [[fx, fy]] : [[fx, fy], [fy, fx]];
@@ -354,7 +359,10 @@ export function packObjectsOntoPlates(
   if (objects.length === 0) return 1;
 
   const usableX = Math.max(1, bedMm.x - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
-  const usableY = Math.max(1, bedMm.y - BAMBU_A1_LIMITS.bedEdgeMarginMm * 2);
+  const usableY = Math.max(
+    1,
+    bedMm.y - BAMBU_A1_LIMITS.bedFrontMarginMm - BAMBU_A1_LIMITS.bedEdgeMarginMm
+  );
   const isByObject = options.printSequence === 'by_object';
   const gap = isByObject
     ? BAMBU_A1_LIMITS.byObjectClearanceRadiusMm
@@ -467,6 +475,7 @@ export interface PlateLayoutPreview {
   bedX: number;
   bedY: number;
   marginMm: number;
+  frontMarginMm: number;
   gapMm: number;
   printSequence: 'by_layer' | 'by_object';
   rodHeightRestricted: boolean;
@@ -476,9 +485,110 @@ export interface PlateLayoutPreview {
   maxCopiesPerPlate: number;
 }
 
+function rectsCollideWithTower(
+  rects: Array<{ x: number; y: number; w: number; d: number }>,
+  tower: { x: number; y: number; w: number; d: number } | undefined,
+  gap: number
+): boolean {
+  if (!tower) return false;
+  const tx1 = tower.x - gap + 0.01;
+  const ty1 = tower.y - gap + 0.01;
+  const tx2 = tower.x + tower.w + gap - 0.01;
+  const ty2 = tower.y + tower.d + gap - 0.01;
+  return rects.some(
+    (r) => r.x < tx2 && r.x + r.w > tx1 && r.y < ty2 && r.y + r.d > ty1
+  );
+}
+
+function rectsWithinZone(
+  rects: Array<{ x: number; y: number; w: number; d: number }>,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number
+): boolean {
+  return rects.every(
+    (r) =>
+      r.x >= minX - 0.01 &&
+      r.x + r.w <= maxX + 0.01 &&
+      r.y >= minY - 0.01 &&
+      r.y + r.d <= maxY + 0.01
+  );
+}
+
 /**
- * Generates exact 2D coordinates on Plate 1 for the Build Plate Mini-Map SVG,
- * matching `calculateCopiesPerPlate` and `packObjectsOntoPlates` rules identically.
+ * Centers a placed cluster inside the printable zone [minX..maxX, minY..maxY] like
+ * Bambu Studio Auto-Arrange on the A1, while guaranteeing zero overlap with the prime tower.
+ */
+function centerRectsInPrintableZone<T extends { x: number; y: number; w: number; d: number }>(
+  rects: T[],
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  gap: number,
+  tower?: { x: number; y: number; w: number; d: number }
+): T[] {
+  if (rects.length === 0) return rects;
+  let bMinX = Infinity;
+  let bMaxX = -Infinity;
+  let bMinY = Infinity;
+  let bMaxY = -Infinity;
+  for (const r of rects) {
+    if (r.x < bMinX) bMinX = r.x;
+    if (r.x + r.w > bMaxX) bMaxX = r.x + r.w;
+    if (r.y < bMinY) bMinY = r.y;
+    if (r.y + r.d > bMaxY) bMaxY = r.y + r.d;
+  }
+
+  const targetCx = (minX + maxX) / 2;
+  const targetCy = (minY + maxY) / 2;
+  const curCx = (bMinX + bMaxX) / 2;
+  const curCy = (bMinY + bMaxY) / 2;
+
+  const clampShift = (dx: number, dy: number): [number, number] => {
+    const cdx = Math.max(minX - bMinX, Math.min(maxX - bMaxX, dx));
+    const cdy = Math.max(minY - bMinY, Math.min(maxY - bMaxY, dy));
+    return [cdx, cdy];
+  };
+
+  const applyShift = (dx: number, dy: number): T[] =>
+    rects.map((r) => ({ ...r, x: r.x + dx, y: r.y + dy }));
+
+  const ideal = clampShift(targetCx - curCx, targetCy - curCy);
+  const candidates: Array<[number, number]> = [ideal];
+
+  if (tower) {
+    // If pure centering hits the back-right prime tower, try minimal left or forward nudges
+    const leftClearDx = tower.x - gap - bMaxX;
+    const frontClearDy = tower.y - gap - bMaxY;
+    candidates.push(
+      clampShift(Math.min(ideal[0], leftClearDx), ideal[1]),
+      clampShift(ideal[0], Math.min(ideal[1], frontClearDy)),
+      clampShift(Math.min(ideal[0], leftClearDx), Math.min(ideal[1], frontClearDy))
+    );
+  }
+  candidates.push([0, 0]);
+
+  let bestShift: [number, number] | null = null;
+  let bestDist = Infinity;
+  for (const [dx, dy] of candidates) {
+    const shifted = applyShift(dx, dy);
+    if (!rectsWithinZone(shifted, minX, maxX, minY, maxY)) continue;
+    if (rectsCollideWithTower(shifted, tower, gap)) continue;
+    const dist = Math.hypot(curCx + dx - targetCx, curCy + dy - targetCy);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestShift = [dx, dy];
+    }
+  }
+  return bestShift ? applyShift(bestShift[0], bestShift[1]) : rects;
+}
+
+/**
+ * Generates realistic Bambu Studio–style centered 2D coordinates on Plate 1 for the Build Plate
+ * Mini-Map SVG, respecting A1 side/back safe margins (5 mm), front purge-line strip (8 mm),
+ * prime tower corner, and By-Object clearances while matching capacity identically.
  */
 export function computePlateLayoutPreview(
   footprintMm: { x: number; y: number; z: number },
@@ -488,8 +598,13 @@ export function computePlateLayoutPreview(
   objectFootprintsMm?: Array<{ x: number; y: number; z: number }>
 ): PlateLayoutPreview {
   const margin = BAMBU_A1_LIMITS.bedEdgeMarginMm;
-  const usableX = Math.max(1, bedMm.x - margin * 2);
-  const usableY = Math.max(1, bedMm.y - margin * 2);
+  const frontMargin = BAMBU_A1_LIMITS.bedFrontMarginMm;
+  const minX = margin;
+  const maxX = Math.max(minX + 1, bedMm.x - margin);
+  const minY = frontMargin;
+  const maxY = Math.max(minY + 1, bedMm.y - margin);
+  const usableX = maxX - minX;
+  const usableY = maxY - minY;
   const isByObject = options.printSequence === 'by_object';
   const gap = isByObject
     ? BAMBU_A1_LIMITS.byObjectClearanceRadiusMm
@@ -503,6 +618,7 @@ export function computePlateLayoutPreview(
     const tower = isByObject ? undefined : options.primeTowerMm;
     const tw = tower ? Math.min(tower.x, tower.y) : 0;
     const td = tower ? Math.max(tower.x, tower.y) : 0;
+    const towerBox = tower ? { x: maxX - tw, y: maxY - td, w: tw, d: td } : undefined;
     const limitX = tower ? usableX - tw - gap : usableX;
     const limitY = tower ? usableY - td - gap : usableY;
     const shelfMaxX = (yBottom: number, rowDepth: number) =>
@@ -515,7 +631,7 @@ export function computePlateLayoutPreview(
       hasTallObject: boolean;
     }
     const shelves: Shelf[] = [];
-    const placed: PlateLayoutRect[] = [];
+    const placedRaw: PlateLayoutRect[] = [];
     let copiesPlaced = 0;
 
     // Place full copies onto Plate 1 until Plate 1 is full (up to quantity)
@@ -546,8 +662,8 @@ export function computePlateLayoutPreview(
             const xPos = shelf.usedX + gap;
             if (xPos + w <= shelfMaxX(shelf.y, newDepth)) {
               trialPlaced.push({
-                x: margin + xPos,
-                y: margin + shelf.y,
+                x: minX + xPos,
+                y: minY + shelf.y,
                 w,
                 d,
                 label: `#${copy}`,
@@ -568,8 +684,8 @@ export function computePlateLayoutPreview(
             if (nextY + d <= usableY && w <= shelfMaxX(nextY, d)) {
               trialShelves.push({ y: nextY, depth: d, usedX: w, hasTallObject: isTall });
               trialPlaced.push({
-                x: margin,
-                y: margin + nextY,
+                x: minX,
+                y: minY + nextY,
                 w,
                 d,
                 label: `#${copy}`,
@@ -586,28 +702,37 @@ export function computePlateLayoutPreview(
       }
       if (!allFit) break;
       shelves.splice(0, shelves.length, ...trialShelves);
-      placed.push(...trialPlaced);
+      placedRaw.push(...trialPlaced);
       copiesPlaced++;
     }
+
+    const centered = centerRectsInPrintableZone(
+      placedRaw,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      gap,
+      towerBox
+    );
 
     return {
       bedX: bedMm.x,
       bedY: bedMm.y,
       marginMm: margin,
+      frontMarginMm: frontMargin,
       gapMm: gap,
       printSequence: options.printSequence,
       rodHeightRestricted:
         isByObject && validMulti.some((o) => o.z > BAMBU_A1_LIMITS.byObjectHeightToRodMm),
-      placed,
-      ...(tower
-        ? { primeTower: { x: margin + usableX - tw, y: margin + usableY - td, w: tw, d: td } }
-        : {}),
+      placed: centered,
+      ...(towerBox ? { primeTower: towerBox } : {}),
       copiesOnPlate1: Math.max(1, copiesPlaced),
       maxCopiesPerPlate: Math.max(1, copiesPlaced),
     };
   }
 
-  // Single-object identical grid packing (matches calculateCopiesPerPlate)
+  // Single-object identical grid packing (matches calculateCopiesPerPlate capacity)
   const fx = Math.max(1, footprintMm.x);
   const fy = Math.max(1, footprintMm.y);
   const orientations: Array<[number, number]> =
@@ -621,6 +746,8 @@ export function computePlateLayoutPreview(
 
   let bestCells: Array<{ x: number; y: number; w: number; d: number }> = [];
   let bestTower: { x: number; y: number; w: number; d: number } | undefined;
+  let bestOrient: [number, number] = [fx, fy];
+  let bestGridMax: { cols: number; rows: number } = { cols: 1, rows: 1 };
 
   for (const [w, d] of orientations) {
     if (w > usableX || d > usableY) continue;
@@ -630,12 +757,14 @@ export function computePlateLayoutPreview(
       const cells: Array<{ x: number; y: number; w: number; d: number }> = [];
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
-          cells.push({ x: margin + c * (w + gap), y: margin + r * (d + gap), w, d });
+          cells.push({ x: minX + c * (w + gap), y: minY + r * (d + gap), w, d });
         }
       }
       if (cells.length > bestCells.length) {
         bestCells = cells;
         bestTower = undefined;
+        bestOrient = [w, d];
+        bestGridMax = { cols, rows };
       }
       continue;
     }
@@ -646,12 +775,14 @@ export function computePlateLayoutPreview(
       const cells: Array<{ x: number; y: number; w: number; d: number }> = [];
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
-          cells.push({ x: margin + c * (w + gap), y: margin + r * (d + gap), w, d });
+          cells.push({ x: minX + c * (w + gap), y: minY + r * (d + gap), w, d });
         }
       }
       if (cells.length > bestCells.length) {
         bestCells = cells;
         bestTower = undefined;
+        bestOrient = [w, d];
+        bestGridMax = { cols, rows };
       }
       continue;
     }
@@ -666,47 +797,165 @@ export function computePlateLayoutPreview(
         for (let c = 0; c < cols; c++) {
           const cellMaxX = c * (w + gap) + w;
           if (cellMaxX <= limitX || cellMaxY <= limitY) {
-            cells.push({ x: margin + c * (w + gap), y: margin + r * (d + gap), w, d });
+            cells.push({ x: minX + c * (w + gap), y: minY + r * (d + gap), w, d });
           }
         }
       }
       if (cells.length > bestCells.length) {
         bestCells = cells;
-        bestTower = { x: margin + usableX - tw, y: margin + usableY - td, w: tw, d: td };
+        bestTower = { x: maxX - tw, y: maxY - td, w: tw, d: td };
+        bestOrient = [w, d];
+        bestGridMax = { cols, rows };
       }
     }
   }
 
   if (bestCells.length === 0) {
-    // Oversized or tight single copy centered on bed
+    // Oversized or tight single copy centered on full build plate
     const cw = Math.min(bedMm.x, fx);
     const cd = Math.min(bedMm.y, fy);
     bestCells = [{ x: (bedMm.x - cw) / 2, y: (bedMm.y - cd) / 2, w: cw, d: cd }];
     if (tower) {
       bestTower = {
-        x: Math.max(margin, bedMm.x - margin - tower.x),
-        y: Math.max(margin, bedMm.y - margin - tower.y),
+        x: Math.max(minX, maxX - tower.x),
+        y: Math.max(minY, maxY - tower.y),
         w: tower.x,
         d: tower.y,
       };
     }
+    return {
+      bedX: bedMm.x,
+      bedY: bedMm.y,
+      marginMm: margin,
+      frontMarginMm: frontMargin,
+      gapMm: gap,
+      printSequence: options.printSequence,
+      rodHeightRestricted,
+      placed: [{ ...bestCells[0], label: '#1' }],
+      ...(bestTower ? { primeTower: bestTower } : {}),
+      copiesOnPlate1: 1,
+      maxCopiesPerPlate: 1,
+    };
   }
 
-  const showCount = Math.min(Math.max(1, quantity), bestCells.length);
+  const maxCopiesPerPlate = Math.max(1, bestCells.length);
+  const showCount = Math.min(Math.max(1, quantity), maxCopiesPerPlate);
+
+  // Build a compact, balanced, centered Bambu Studio–style cluster for `showCount` copies
+  let chosenCells: Array<{ x: number; y: number; w: number; d: number }> | null = null;
+  let chosenTower = bestTower;
+
+  const orientChoices: Array<[number, number]> =
+    showCount === 1
+      ? [[fx, fy]]
+      : orientations.filter(([w, d]) => w <= usableX && d <= usableY);
+  const towerChoices: Array<{ x: number; y: number; w: number; d: number } | undefined> =
+    tower && !isByObject
+      ? towerOrientations
+          .filter(([tw, td]) => tw <= usableX && td <= usableY)
+          .map(([tw, td]) => ({ x: maxX - tw, y: maxY - td, w: tw, d: td }))
+      : [undefined];
+
+  let bestScore = Infinity;
+  const zoneCx = (minX + maxX) / 2;
+  const zoneCy = (minY + maxY) / 2;
+
+  for (const [w, d] of orientChoices.length > 0 ? orientChoices : [bestOrient]) {
+    const maxCols = isByObject && rodHeightRestricted
+      ? 1
+      : Math.max(1, Math.floor((usableX + gap) / (w + gap)));
+    const maxRows = Math.max(1, Math.floor((usableY + gap) / (d + gap)));
+
+    for (let useCols = 1; useCols <= Math.min(maxCols, showCount); useCols++) {
+      const useRows = Math.ceil(showCount / useCols);
+      if (useRows > maxRows) continue;
+
+      const groupW = useCols * w + (useCols - 1) * gap;
+      const groupD = useRows * d + (useRows - 1) * gap;
+      if (groupW > usableX + 0.01 || groupD > usableY + 0.01) continue;
+
+      const rawGrid: Array<{ x: number; y: number; w: number; d: number }> = [];
+      let remaining = showCount;
+      for (let r = 0; r < useRows; r++) {
+        const countInRow = Math.min(useCols, remaining);
+        remaining -= countInRow;
+        const rowW = countInRow * w + (countInRow - 1) * gap;
+        const rowOffsetX = (groupW - rowW) / 2;
+        for (let c = 0; c < countInRow; c++) {
+          rawGrid.push({
+            x: minX + rowOffsetX + c * (w + gap),
+            y: minY + r * (d + gap),
+            w,
+            d,
+          });
+        }
+      }
+
+      for (const twBox of towerChoices) {
+        const centered = centerRectsInPrintableZone(
+          rawGrid,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          gap,
+          twBox
+        );
+        if (!rectsWithinZone(centered, minX, maxX, minY, maxY)) continue;
+        if (rectsCollideWithTower(centered, twBox, gap)) continue;
+
+        let cx = 0;
+        let cy = 0;
+        for (const r of centered) {
+          cx += r.x + r.w / 2;
+          cy += r.y + r.d / 2;
+        }
+        cx /= centered.length;
+        cy /= centered.length;
+        const centerDist = Math.hypot(cx - zoneCx, cy - zoneCy);
+        // Prefer compact, near-square arrangements centered cleanly on the build plate
+        const score =
+          Math.max(groupW, groupD) + 0.35 * Math.abs(groupW - groupD) + 0.6 * centerDist;
+        if (score < bestScore) {
+          bestScore = score;
+          chosenCells = centered;
+          chosenTower = twBox;
+        }
+      }
+    }
+  }
+
+  // Fallback for L-shaped full-plate fills wrapping around the prime tower
+  if (!chosenCells) {
+    const picked = bestCells.slice(0, showCount);
+    chosenCells = centerRectsInPrintableZone(
+      picked,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      gap,
+      bestTower
+    );
+    chosenTower = bestTower;
+  }
+
+  void bestGridMax;
   return {
     bedX: bedMm.x,
     bedY: bedMm.y,
     marginMm: margin,
+    frontMarginMm: frontMargin,
     gapMm: gap,
     printSequence: options.printSequence,
     rodHeightRestricted,
-    placed: bestCells.slice(0, showCount).map((cell, idx) => ({
+    placed: chosenCells.map((cell, idx) => ({
       ...cell,
       label: `#${idx + 1}`,
     })),
-    ...(bestTower ? { primeTower: bestTower } : {}),
+    ...(chosenTower ? { primeTower: chosenTower } : {}),
     copiesOnPlate1: showCount,
-    maxCopiesPerPlate: Math.max(1, bestCells.length),
+    maxCopiesPerPlate,
   };
 }
 
@@ -1234,12 +1483,14 @@ export function calculateServerQuote(
   }
 
   // Print time estimation
+  // Real Bambu Lab A1 average volumetric throughput across outer walls, overhangs, top/bottom,
+  // travels, and retractions is ~38% of peak volumetric flow (~6.8 mm³/s at 0.2 mm ≈ 30 g/hr PLA).
   const layerFactor = Math.pow(layerHeight / 0.2, 0.72);
   const supportTimeFactor =
-    req.supports === 'heavy' ? 1.18 : req.supports === 'light' ? 1.07 : 1.0;
+    req.supports === 'heavy' ? 1.22 : req.supports === 'light' ? 1.1 : 1.0;
   const effectiveFlowMm3PerSec = Math.max(
     1.5,
-    pricing.volumetricFlowMm3PerSec * 0.62 * layerFactor
+    pricing.volumetricFlowMm3PerSec * 0.38 * layerFactor
   );
   // Prime tower extrusion time (per plate)
   const primeTowerSecondsPerPlate =
@@ -1278,24 +1529,47 @@ export function calculateServerQuote(
         )
       );
     } else if (isMulticolor && savedPurgePlates > 0) {
-      // Same-plate multiple copies: split per-plate swap + prime-tower time from pureJobHours
-      // using BOTH the swap/tower model AND a 3D mesh physics cross-check (so painted .3mf files
-      // without embedded .gcode never multiply hours of AMS swaps by quantity).
+      // Same-plate multiple copies: split per-plate swap + prime-tower time from pureJobHours.
+      // When exact swap count is known (plate_*.gcode or paint_color), trust swap+tower duration directly;
+      // otherwise cross-check with realistic multicolor extrusion time from both mesh & net model grams.
       const swapBasedOneJobHours =
         ((rawSwapSecondsPerPlate + primeTowerSecondsPerPlate) * originalPlates) / 3600;
-      const meshImpliedOneJobHours = hasMeshGeometry
-        ? Math.max(0, pureJobHours - meshExtrusionOneCopyHours * 1.35)
-        : 0;
-      const embeddedOneJobHours = Math.min(
-        pureJobHours * 0.94,
-        Math.max(swapBasedOneJobHours, meshImpliedOneJobHours)
-      );
-      const pureExtrusionOneCopyHours = Math.max(0.03, pureJobHours - embeddedOneJobHours);
+      const hasKnownSwapCount = Boolean(direct!.slicerSwapCount && direct!.slicerSwapCount > 0);
+      const netModelOneCopyGrams = totalModelGrams / (quantity * wasteMultiplier);
+      const gramBasedExtrusionOneCopyHours =
+        netModelOneCopyGrams > 0
+          ? (((netModelOneCopyGrams / avgDensity) * 1000) / effectiveFlowMm3PerSec / 3600) *
+            supportTimeFactor
+          : 0;
+      // Multicolor parts print internal color-interface walls & extra per-color retractions (~1.25×)
+      const multicolorExtrusionOneCopyHours =
+        Math.max(meshExtrusionOneCopyHours, gramBasedExtrusionOneCopyHours) * 1.25;
+
+      let embeddedOneJobHours: number;
+      if (hasKnownSwapCount) {
+        embeddedOneJobHours = Math.min(pureJobHours * 0.85, swapBasedOneJobHours);
+      } else if (hasMeshGeometry || gramBasedExtrusionOneCopyHours > 0) {
+        const impliedSwapHours = Math.max(0, pureJobHours - multicolorExtrusionOneCopyHours);
+        embeddedOneJobHours = Math.min(
+          pureJobHours * 0.82,
+          Math.max(swapBasedOneJobHours, impliedSwapHours)
+        );
+      } else {
+        embeddedOneJobHours = Math.min(pureJobHours * 0.82, swapBasedOneJobHours);
+      }
+
+      const pureExtrusionOneCopyHours = Math.max(0.05, pureJobHours - embeddedOneJobHours);
       const perPlateSwapAndTowerHours = embeddedOneJobHours / originalPlates;
+      // Inter-object travel & retraction overhead (~6% max) when multiple copies share a plate
+      const copiesOnFirstPlate = Math.min(quantity, copiesPerPlate);
+      const multiCopyTravelFactor =
+        copiesOnFirstPlate > 1
+          ? 1 + 0.06 * Math.min(1, (copiesOnFirstPlate - 1) / 6)
+          : 1;
       estimatedPrintHours = roundTwoDecimals(
         Math.max(
           0.1,
-          pureExtrusionOneCopyHours * quantity * controlTimeMultiplier +
+          pureExtrusionOneCopyHours * quantity * controlTimeMultiplier * multiCopyTravelFactor +
             perPlateSwapAndTowerHours * batchPlates +
             batchPlates * overheadHours
         )
