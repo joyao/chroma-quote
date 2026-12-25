@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import type {
   ColorAllocationInput,
+  InfillPattern,
   MakerWorldInspectResponse,
   PublicCatalogResponse,
   PublicFilament,
@@ -33,7 +34,11 @@ import {
   parseMakerWorldSmartText,
   parseMakerWorldUrl,
 } from '../../shared/makerworld';
-import { estimatePrimeTowerFootprintMm } from '../../shared/pricing';
+import {
+  estimatePrimeTowerFootprintMm,
+  INFILL_PATTERN_LIST,
+  INFILL_PATTERN_SPECS,
+} from '../../shared/pricing';
 import {
   estimatePartLayerSwaps,
   estimatePlatesNeeded,
@@ -148,6 +153,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [quantityDraft, setQuantityDraft] = useState<string | null>(null);
   const [layerHeightMm, setLayerHeightMm] = useState(0.2);
   const [infillPercent, setInfillPercent] = useState(15);
+  const [infillPattern, setInfillPattern] = useState<InfillPattern>('gyroid');
   const [wallLoops, setWallLoops] = useState(3);
   const [supports, setSupports] = useState<SupportLevel>('none');
   const [multicolorMode, setMulticolorMode] = useState<'component' | 'layer' | 'painted'>('component');
@@ -308,6 +314,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         setLayerHeightMm(closest);
       }
       if (ps.infillPercent !== undefined) setInfillPercent(ps.infillPercent);
+      if (ps.infillPattern !== undefined) setInfillPattern(ps.infillPattern);
       if (ps.wallLoops !== undefined) setWallLoops(Math.max(1, Math.min(8, ps.wallLoops)));
       if (ps.supports !== undefined) setSupports(ps.supports ? 'light' : 'none');
     }
@@ -881,6 +888,13 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           return out.length > 0 ? out : undefined;
         };
 
+        const basePs = model?.projectPrintSettings;
+        const baselineLayerMm = basePs?.layerHeightMm
+          ? [0.12, 0.16, 0.2, 0.28].reduce((a, b) =>
+              Math.abs(b - basePs.layerHeightMm!) < Math.abs(a - basePs.layerHeightMm!) ? b : a
+            )
+          : 0.2;
+
         const directMetrics = usingMakerWorldSpecs
           ? {
               weightGrams: mwWeightGrams,
@@ -889,6 +903,13 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               modelTitle: mwData?.title,
               profileName: activeMwProfile?.title,
               originalPlates: activeMwProfile?.plateCount || 1,
+              baselineSettings: {
+                layerHeightMm: 0.2,
+                infillPercent: 15,
+                infillPattern: 'gyroid' as InfillPattern,
+                wallLoops: 3,
+                supports: 'none' as SupportLevel,
+              },
             }
           : using3mfSlicerSpecs && model?.slicerMetadata
           ? {
@@ -917,8 +938,16 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 ? {
                     slicerSwapCount:
                       model.slicerMetadata.gcodeSwapCount || model.paintedSwaps?.totalSwaps,
+                    hasExactGcode: Boolean(model.slicerMetadata.gcodeSwapCount),
                   }
                 : {}),
+              baselineSettings: {
+                layerHeightMm: baselineLayerMm,
+                infillPercent: basePs?.infillPercent ?? 15,
+                infillPattern: basePs?.infillPattern ?? 'gyroid',
+                wallLoops: basePs?.wallLoops ? Math.max(1, Math.min(8, basePs.wallLoops)) : 3,
+                supports: (basePs?.supports ? 'light' : 'none') as SupportLevel,
+              },
             }
           : undefined;
 
@@ -984,6 +1013,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
           quantity,
           layerHeightMm,
           infillPercent,
+          infillPattern,
           wallLoops,
           supports,
           colors: effectiveFilamentsForQuote.map((s) => ({
@@ -1029,6 +1059,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     quantity,
     layerHeightMm,
     infillPercent,
+    infillPattern,
     wallLoops,
     supports,
     effectiveFilamentsForQuote,
@@ -1190,8 +1221,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               ? `尺寸：${quote.scaledDimensionsMm.x} × ${quote.scaledDimensionsMm.y} × ${quote.scaledDimensionsMm.z} mm（縮放 ${scalePercent}%）`
               : null,
             usingMakerWorldSpecs
-              ? `數量：${quantity} 件｜依 MakerWorld 切片數據（${mwWeightGrams}g / ${mwHours}h${mwMins}m）`
-              : `數量：${quantity} 件｜層高 ${layerHeightMm}mm｜填充 ${infillPercent}%｜外牆 ${wallLoops} 層｜支撐：${
+              ? `數量：${quantity} 件｜依 MakerWorld 切片數據（${mwWeightGrams}g / ${mwHours}h${mwMins}m）｜填充 ${infillPercent}%（${INFILL_PATTERN_SPECS[infillPattern].labelZh.split('（')[0]}）`
+              : `數量：${quantity} 件｜層高 ${layerHeightMm}mm｜填充 ${infillPercent}%（${INFILL_PATTERN_SPECS[infillPattern].labelZh.split('（')[0]}）｜外牆 ${wallLoops} 層｜支撐：${
                   supports === 'none' ? '無' : supports === 'light' ? '輕度' : '高度'
                 }`,
             `使用線材（預估總重 ${quote.estimatedWeightGrams}g）：`,
@@ -1982,7 +2013,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       {/* Right Column: Configuration + Live Quote Breakdown */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {/* 1. Filaments & Print by Object / AMS Multicolor */}
-        <div className="surface-card">
+        <div className="surface-card no-print">
           <div className="card-section">
             <input
               ref={appendFileInputRef}
@@ -2712,6 +2743,24 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
               </div>
 
               <div className="field">
+                <label className="field-label" htmlFor="select-infill-pattern">
+                  {t.infillPattern}
+                </label>
+                <select
+                  id="select-infill-pattern"
+                  className="select"
+                  value={infillPattern}
+                  onChange={(e) => setInfillPattern(e.target.value as InfillPattern)}
+                >
+                  {INFILL_PATTERN_LIST.map((pat) => (
+                    <option key={pat.id} value={pat.id}>
+                      {locale === 'zh-TW' ? pat.labelZh : pat.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
                 <label className="field-label" htmlFor="select-walls">
                   {t.wallLoops}
                 </label>
@@ -2892,6 +2941,52 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
 
         {/* 3. Live Quote & Transparent Breakdown */}
         <div id="quote-breakdown-card" className="surface-card card-section">
+          {quote && (
+            <div className="print-quote-header">
+              <div>
+                <div className="print-quote-brand">
+                  {locale === 'zh-TW'
+                    ? 'ChromaQuote · 3D 列印估價單'
+                    : 'ChromaQuote · 3D Print Quote'}
+                </div>
+                <div className="print-quote-meta">
+                  <div>
+                    <strong>
+                      {usingMakerWorldSpecs ? mwData?.title || 'MakerWorld Model' : model?.fileName}
+                    </strong>
+                    {!usingMakerWorldSpecs && model && (
+                      <span>
+                        {' '}
+                        · {quote.scaledDimensionsMm.x}×{quote.scaledDimensionsMm.y}×
+                        {quote.scaledDimensionsMm.z} mm ({scalePercent}%)
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    {catalog.printer.name} ·{' '}
+                    {locale === 'zh-TW'
+                      ? `數量 ${quantity} 件｜層高 ${layerHeightMm}mm｜填充 ${infillPercent}%（${INFILL_PATTERN_SPECS[infillPattern].labelZh.split('（')[0]}）｜外牆 ${wallLoops} 層｜支撐：${
+                          supports === 'none' ? '無' : supports === 'light' ? '輕度' : '高度'
+                        }`
+                      : `Qty ${quantity} | ${layerHeightMm}mm | ${infillPercent}% ${INFILL_PATTERN_SPECS[infillPattern].label.split(' (')[0]} | ${wallLoops} walls | Supports: ${supports}`}
+                  </div>
+                  {mwData?.canonicalUrl && (
+                    <div className="mono" style={{ fontSize: 10 }}>
+                      {mwData.canonicalUrl}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {model?.plateThumbnails && model.plateThumbnails[0] && (
+                <img
+                  src={model.plateThumbnails[0].dataUrl}
+                  alt="Plate preview"
+                  className="print-quote-thumb"
+                />
+              )}
+            </div>
+          )}
+
           <div className="section-heading">
             <span className="section-heading-left">
               <Receipt size={15} />

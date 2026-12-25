@@ -234,7 +234,26 @@ export interface DirectSlicerMetrics {
   slicerPrimeTowerGrams?: number;
   /** Exact filament change count parsed from .gcode or triangle paint_color in a .3mf */
   slicerSwapCount?: number;
+  /** True only when slicerSwapCount/flush came from exact Metadata/plate_*.gcode (not partial paint_color) */
+  hasExactGcode?: boolean;
+  /** Original slicer settings stored inside the .3mf / profile so user overrides (infill %, pattern, walls, layer height, supports) scale weight & time accurately */
+  baselineSettings?: {
+    layerHeightMm?: number;
+    infillPercent?: number;
+    infillPattern?: InfillPattern;
+    wallLoops?: number;
+    supports?: SupportLevel;
+  };
 }
+
+export type InfillPattern =
+  | 'gyroid'
+  | 'grid'
+  | 'crosshatch'
+  | 'cubic'
+  | 'honeycomb'
+  | 'rectilinear'
+  | 'lightning';
 
 /** One AMS color change: the nozzle switches FROM one filament TO another (the incoming filament is flushed) */
 export interface SwapTransitionInput {
@@ -258,6 +277,7 @@ export interface QuoteRequest {
   quantity: number;
   layerHeightMm: number;
   infillPercent: number;
+  infillPattern?: InfillPattern;
   wallLoops: number;
   supports: SupportLevel;
   colors: ColorAllocationInput[];

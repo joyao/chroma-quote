@@ -2041,25 +2041,179 @@ textarea {
   }
 }
 
-/* Printable Quote Sheet */
+/* Printable 1-Page Quote Sheet */
+.print-quote-header {
+  display: none;
+}
+
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 9mm 11mm;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    font-size: 12px !important;
+    line-height: 1.35 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
   .site-header,
   .mobile-bottom-nav,
   .mobile-quote-dock,
+  .viewport-column,
   .viewport-toolbar,
   .upload-overlay,
   .quote-actions-row,
   .quick-swatch-grid,
+  .coupon-box,
   .no-print {
     display: none !important;
   }
-  body {
-    background: #ffffff;
+
+  .app-main,
+  .page-container,
+  .quote-layout {
+    display: block !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
-  .surface-card,
-  .viewport-card {
-    box-shadow: none;
-    border-color: #d4d4d8;
+
+  #quote-breakdown-card {
+    box-shadow: none !important;
+    border: 1px solid #d4d4d8 !important;
+    border-radius: 10px !important;
+    padding: 12px 14px !important;
+    margin: 0 !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  #quote-breakdown-card > .section-heading {
+    display: none !important;
+  }
+
+  .print-quote-header {
+    display: flex !important;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    border-bottom: 1.5px solid #18181b;
+  }
+
+  .print-quote-brand {
+    font-size: 15px;
+    font-weight: 800;
+    color: #18181b;
+    letter-spacing: -0.01em;
+  }
+
+  .print-quote-meta {
+    margin-top: 3px;
+    font-size: 11px;
+    color: #52525b;
+    line-height: 1.4;
+  }
+
+  .print-quote-thumb {
+    width: 52px;
+    height: 52px;
+    object-fit: contain;
+    border-radius: 6px;
+    border: 1px solid #e4e4e7;
+    background: #ffffff;
+    flex-shrink: 0;
+  }
+
+  .quote-hero {
+    padding: 10px 14px !important;
+    margin-bottom: 8px !important;
+    border-radius: 8px !important;
+  }
+
+  .quote-total-price {
+    font-size: 24px !important;
+  }
+
+  .quote-kpi-row {
+    margin-top: 8px !important;
+    padding-top: 8px !important;
+    gap: 12px !important;
+  }
+
+  .quote-kpi-value {
+    font-size: 14px !important;
+  }
+
+  .stock-banner {
+    padding: 6px 10px !important;
+    margin-bottom: 6px !important;
+    font-size: 11px !important;
+  }
+
+  .color-usage-list {
+    gap: 4px !important;
+    margin-top: 6px !important;
+  }
+
+  .color-usage-item {
+    padding: 4px 8px !important;
+    font-size: 11.5px !important;
+  }
+
+  #purge-method-note {
+    font-size: 10.5px !important;
+    margin-top: 4px !important;
+    line-height: 1.35 !important;
+  }
+
+  .plate-minimap-card {
+    margin-top: 8px !important;
+    padding: 8px 10px !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .plate-minimap-header {
+    margin-bottom: 6px !important;
+  }
+
+  .plate-minimap-body {
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 12px !important;
+  }
+
+  .plate-minimap-svg {
+    width: 112px !important;
+    margin: 0 !important;
+  }
+
+  .plate-minimap-legend {
+    gap: 3px !important;
+    font-size: 10.5px !important;
+    line-height: 1.35 !important;
+  }
+
+  .breakdown-table {
+    margin-top: 4px !important;
+  }
+
+  .breakdown-table td {
+    padding: 3.5px 0 !important;
+    font-size: 11.5px !important;
   }
 }
 

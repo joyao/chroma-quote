@@ -48,6 +48,7 @@ export interface Painted3mfSwapSummary {
 export interface ProjectPrintSettings {
   layerHeightMm?: number;
   infillPercent?: number;
+  infillPattern?: 'gyroid' | 'grid' | 'crosshatch' | 'cubic' | 'honeycomb' | 'rectilinear' | 'lightning';
   wallLoops?: number;
   supports?: boolean;
 }
@@ -1550,6 +1551,7 @@ async function parse3mfBuffer(
         filament_density?: string[] | string;
         layer_height?: string | number;
         sparse_infill_density?: string | number;
+        sparse_infill_pattern?: string;
         wall_loops?: string | number;
         enable_support?: string | number | boolean;
       };
@@ -1586,6 +1588,16 @@ async function parse3mfBuffer(
       const infill = parseFloat(infillRaw);
       if (Number.isFinite(infill) && infill >= 0 && infill <= 100) {
         projSettings.infillPercent = Math.round(infill);
+      }
+      const rawPattern = String(settings.sparse_infill_pattern ?? '').toLowerCase().trim();
+      if (rawPattern) {
+        if (rawPattern.includes('gyroid')) projSettings.infillPattern = 'gyroid';
+        else if (rawPattern.includes('crosshatch') || rawPattern.includes('zig')) projSettings.infillPattern = 'crosshatch';
+        else if (rawPattern.includes('cubic')) projSettings.infillPattern = 'cubic';
+        else if (rawPattern.includes('honeycomb')) projSettings.infillPattern = 'honeycomb';
+        else if (rawPattern.includes('lightning')) projSettings.infillPattern = 'lightning';
+        else if (rawPattern.includes('rectilinear') || rawPattern.includes('monotonic') || rawPattern.includes('line')) projSettings.infillPattern = 'rectilinear';
+        else if (rawPattern.includes('grid') || rawPattern.includes('triangle')) projSettings.infillPattern = 'grid';
       }
       const walls = parseInt(String(settings.wall_loops ?? ''), 10);
       if (Number.isFinite(walls) && walls >= 1 && walls <= 12) {
