@@ -42,8 +42,8 @@ export interface InfillPatternSpec {
 export const INFILL_PATTERN_SPECS: Record<InfillPattern, InfillPatternSpec> = {
   gyroid: {
     id: 'gyroid',
-    label: 'Gyroid (Recommended · Non-crossing)',
-    labelZh: '螺旋體 Gyroid（A1 推薦・不刮噴嘴）',
+    label: 'Gyroid (Default · Non-crossing)',
+    labelZh: '螺旋體 Gyroid（預設・不刮噴嘴）',
     volumeFactor: 1.0,
     timeFactor: 1.12,
   },
@@ -57,7 +57,7 @@ export const INFILL_PATTERN_SPECS: Record<InfillPattern, InfillPatternSpec> = {
   grid: {
     id: 'grid',
     label: 'Grid (Standard)',
-    labelZh: '網格 Grid（標準預設）',
+    labelZh: '網格 Grid（標準）',
     volumeFactor: 1.0,
     timeFactor: 1.0,
   },
@@ -1482,7 +1482,7 @@ export function calculateServerQuote(
     const bs = direct!.baselineSettings;
     const baseLayerH = Math.max(0.08, Math.min(0.36, bs?.layerHeightMm ?? 0.2));
     const baseInfillPct = Math.max(0, Math.min(100, bs?.infillPercent ?? 15));
-    const basePatternSpec = resolveInfillPattern(bs?.infillPattern ?? 'grid');
+    const basePatternSpec = resolveInfillPattern(bs?.infillPattern ?? 'gyroid');
     const baseWallLoops = Math.max(1, Math.min(8, Math.round(bs?.wallLoops ?? 2)));
     const baseSupports: SupportLevel = bs?.supports ?? 'none';
 

@@ -319,7 +319,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         setLayerHeightMm(closest);
       }
       if (ps.infillPercent !== undefined) setInfillPercent(ps.infillPercent);
-      if (ps.infillPattern !== undefined) setInfillPattern(ps.infillPattern);
+      // Keep studio default sparse infill pattern as Gyroid (螺旋體) even if the .3mf used Grid;
+      // baselineSettings still records ps.infillPattern so time/weight delta stays accurate.
       if (ps.wallLoops !== undefined) setWallLoops(Math.max(1, Math.min(8, ps.wallLoops)));
       if (ps.supports !== undefined) setSupports(ps.supports ? 'light' : 'none');
     }
