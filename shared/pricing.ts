@@ -559,12 +559,15 @@ function centerRectsInPrintableZone<T extends { x: number; y: number; w: number;
   const candidates: Array<[number, number]> = [ideal];
 
   if (tower) {
-    // If pure centering hits the back-right prime tower, try minimal left or forward nudges
+    // If pure centering hits the prime tower (back-left on Bambu A1), try minimal right/left or forward nudges
+    const rightClearDx = tower.x + tower.w + gap - bMinX;
     const leftClearDx = tower.x - gap - bMaxX;
     const frontClearDy = tower.y - gap - bMaxY;
     candidates.push(
+      clampShift(Math.max(ideal[0], rightClearDx), ideal[1]),
       clampShift(Math.min(ideal[0], leftClearDx), ideal[1]),
       clampShift(ideal[0], Math.min(ideal[1], frontClearDy)),
+      clampShift(Math.max(ideal[0], rightClearDx), Math.min(ideal[1], frontClearDy)),
       clampShift(Math.min(ideal[0], leftClearDx), Math.min(ideal[1], frontClearDy))
     );
   }
@@ -588,7 +591,7 @@ function centerRectsInPrintableZone<T extends { x: number; y: number; w: number;
 /**
  * Generates realistic Bambu Studio–style centered 2D coordinates on Plate 1 for the Build Plate
  * Mini-Map SVG, respecting A1 side/back safe margins (5 mm), front purge-line strip (8 mm),
- * prime tower corner, and By-Object clearances while matching capacity identically.
+ * back-left prime tower corner, and By-Object clearances while matching capacity identically.
  */
 export function computePlateLayoutPreview(
   footprintMm: { x: number; y: number; z: number },
@@ -618,11 +621,11 @@ export function computePlateLayoutPreview(
     const tower = isByObject ? undefined : options.primeTowerMm;
     const tw = tower ? Math.min(tower.x, tower.y) : 0;
     const td = tower ? Math.max(tower.x, tower.y) : 0;
-    const towerBox = tower ? { x: maxX - tw, y: maxY - td, w: tw, d: td } : undefined;
-    const limitX = tower ? usableX - tw - gap : usableX;
+    const towerBox = tower ? { x: minX, y: maxY - td, w: tw, d: td } : undefined;
+    const towerClearX = tower ? tw + gap : 0;
     const limitY = tower ? usableY - td - gap : usableY;
-    const shelfMaxX = (yBottom: number, rowDepth: number) =>
-      tower && yBottom + rowDepth > limitY ? limitX : usableX;
+    const shelfStartX = (yBottom: number, rowDepth: number) =>
+      tower && yBottom + rowDepth > limitY ? towerClearX : 0;
 
     interface Shelf {
       y: number;
@@ -659,8 +662,10 @@ export function computePlateLayoutPreview(
           for (const [w, d] of candidates) {
             const newDepth = Math.max(shelf.depth, d);
             if (shelf.y + newDepth > usableY) continue;
+            // Don't let an existing front-left shelf grow upward into the top-left prime tower
+            if (tower && shelf.y + shelf.depth <= limitY && shelf.y + newDepth > limitY) continue;
             const xPos = shelf.usedX + gap;
-            if (xPos + w <= shelfMaxX(shelf.y, newDepth)) {
+            if (xPos + w <= usableX) {
               trialPlaced.push({
                 x: minX + xPos,
                 y: minY + shelf.y,
@@ -681,10 +686,16 @@ export function computePlateLayoutPreview(
           const last = trialShelves[trialShelves.length - 1];
           const nextY = last ? last.y + last.depth + gap : 0;
           for (const [w, d] of candidates) {
-            if (nextY + d <= usableY && w <= shelfMaxX(nextY, d)) {
-              trialShelves.push({ y: nextY, depth: d, usedX: w, hasTallObject: isTall });
+            const startX = shelfStartX(nextY, d);
+            if (nextY + d <= usableY && startX + w <= usableX) {
+              trialShelves.push({
+                y: nextY,
+                depth: d,
+                usedX: startX + w,
+                hasTallObject: isTall,
+              });
               trialPlaced.push({
-                x: minX,
+                x: minX + startX,
                 y: minY + nextY,
                 w,
                 d,
@@ -789,21 +800,24 @@ export function computePlateLayoutPreview(
 
     for (const [tw, td] of towerOrientations) {
       if (tw > usableX || td > usableY) continue;
-      const limitX = usableX - tw - gap;
+      // Align columns from the right edge so the back-left prime tower corner stays cleanly open
+      const totalGridW = cols * w + (cols - 1) * gap;
+      const rightStartX = usableX - totalGridW;
+      const towerClearX = tw + gap;
       const limitY = usableY - td - gap;
       const cells: Array<{ x: number; y: number; w: number; d: number }> = [];
       for (let r = 0; r < rows; r++) {
         const cellMaxY = r * (d + gap) + d;
         for (let c = 0; c < cols; c++) {
-          const cellMaxX = c * (w + gap) + w;
-          if (cellMaxX <= limitX || cellMaxY <= limitY) {
-            cells.push({ x: minX + c * (w + gap), y: minY + r * (d + gap), w, d });
+          const cellMinX = rightStartX + c * (w + gap);
+          if (cellMinX >= towerClearX - 0.01 || cellMaxY <= limitY + 0.01) {
+            cells.push({ x: minX + cellMinX, y: minY + r * (d + gap), w, d });
           }
         }
       }
       if (cells.length > bestCells.length) {
         bestCells = cells;
-        bestTower = { x: maxX - tw, y: maxY - td, w: tw, d: td };
+        bestTower = { x: minX, y: maxY - td, w: tw, d: td };
         bestOrient = [w, d];
         bestGridMax = { cols, rows };
       }
@@ -817,7 +831,7 @@ export function computePlateLayoutPreview(
     bestCells = [{ x: (bedMm.x - cw) / 2, y: (bedMm.y - cd) / 2, w: cw, d: cd }];
     if (tower) {
       bestTower = {
-        x: Math.max(minX, maxX - tower.x),
+        x: minX,
         y: Math.max(minY, maxY - tower.y),
         w: tower.x,
         d: tower.y,
@@ -853,7 +867,7 @@ export function computePlateLayoutPreview(
     tower && !isByObject
       ? towerOrientations
           .filter(([tw, td]) => tw <= usableX && td <= usableY)
-          .map(([tw, td]) => ({ x: maxX - tw, y: maxY - td, w: tw, d: td }))
+          .map(([tw, td]) => ({ x: minX, y: maxY - td, w: tw, d: td }))
       : [undefined];
 
   let bestScore = Infinity;
