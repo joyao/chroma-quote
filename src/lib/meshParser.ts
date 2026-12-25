@@ -83,6 +83,11 @@ export interface ModelComponent {
   defaultSlotIndex?: number;
 }
 
+export interface PlateThumbnailEntry {
+  plateIndex: number;
+  dataUrl: string;
+}
+
 export interface ParsedModel {
   fileName: string;
   format: 'STL' | '3MF' | 'OBJ' | 'ZIP' | 'SAMPLE';
@@ -109,6 +114,8 @@ export interface ParsedModel {
   paintedSwaps?: Painted3mfSwapSummary;
   /** Slicer print settings read from Metadata/project_settings.config */
   projectPrintSettings?: ProjectPrintSettings;
+  /** Native Bambu Studio rendered plate preview thumbnails (Metadata/plate_N.png) */
+  plateThumbnails?: PlateThumbnailEntry[];
   zipContext?: ZipArchiveContext;
 }
 
@@ -1688,6 +1695,41 @@ async function parse3mfBuffer(
         };
       }
     }
+  }
+
+  // Extract native Bambu Studio plate preview thumbnails (Metadata/plate_N.png)
+  const thumbMap = new Map<number, string>();
+  const thumbFiles = Object.keys(zip.files).filter((f) =>
+    /^metadata\/plate_\d+\.png$/i.test(f)
+  );
+  const fallbackTopFiles =
+    thumbFiles.length > 0
+      ? []
+      : Object.keys(zip.files).filter((f) => /^metadata\/top_plate_\d+\.png$/i.test(f));
+  const selectedThumbPaths = (thumbFiles.length > 0 ? thumbFiles : fallbackTopFiles)
+    .sort((a, b) => {
+      const na = parseInt(a.match(/(\d+)\.png$/i)?.[1] || '0', 10);
+      const nb = parseInt(b.match(/(\d+)\.png$/i)?.[1] || '0', 10);
+      return na - nb;
+    })
+    .slice(0, 8);
+
+  for (const tPath of selectedThumbPaths) {
+    const plateIndex = parseInt(tPath.match(/(\d+)\.png$/i)?.[1] || '1', 10);
+    try {
+      const base64 = await zip.files[tPath].async('base64');
+      // Skip tiny blank PNG placeholders (< 400 bytes base64)
+      if (base64 && base64.length > 400) {
+        thumbMap.set(plateIndex, `data:image/png;base64,${base64}`);
+      }
+    } catch {
+      // ignore corrupted thumbnail entry
+    }
+  }
+  if (thumbMap.size > 0) {
+    parsedModel.plateThumbnails = Array.from(thumbMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([plateIndex, dataUrl]) => ({ plateIndex, dataUrl }));
   }
 
   return parsedModel;

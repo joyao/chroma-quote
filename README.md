@@ -13,8 +13,8 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 
 ### 3D Model Analysis & Preview (100% Client-Side)
 - **Supported Formats**: `.STL` (Binary & ASCII), `.3MF`, `.OBJ`, and `.ZIP` archives (auto-extracts multi-part kits, ignores `__MACOSX/`, packs all parts on the build plate, and includes a part switcher dropdown).
-- **Exact Bambu Studio / MakerWorld `.3MF` Metadata**: Reads `Metadata/slice_info.config` (and `Metadata/plate_*.json`) inside `.3mf` files to extract exact sliced weight (`g`), print time, plate count, and AMS filament colors — and auto-matches them against your personal filament library.
-- **Interactive Three.js 3D Preview**: Calibrated build plate with fit/overflow checks (default `256 × 256 × 256 mm` for Bambu Lab A1 + AMS lite, configurable for any printer) and realistic finish shaders (`Matte`, `Glossy`, `Silk`, `Translucent`, `Sparkle`).
+- **Exact Bambu Studio / MakerWorld `.3MF` Metadata & Native Plate Thumbnails**: Reads `Metadata/slice_info.config`, `Metadata/plate_*.gcode` (exact swaps, flush grams, prime tower mass), `Metadata/project_settings.config`, and native `Metadata/plate_*.png` color plate thumbnails (with click-to-zoom preview), auto-matching AMS slots against your personal filament library.
+- **Interactive Three.js 3D Preview & 2D Build Plate Mini-Map**: Calibrated build plate with fit/overflow checks (default `256 × 256 × 256 mm` for Bambu Lab A1 + AMS lite, configurable for any printer), realistic finish shaders (`Matte`, `Glossy`, `Silk`, `Translucent`, `Sparkle`), and a live top-down **2D Build Plate Mini-Map** showing Plate 1 part placements, the prime tower corner, and By-Object `73 mm` clearance halos / `25 mm` X-gantry rod limit.
 - **Per-Component & Per-Layer Multicolor 3D Preview**:
   - **By Component**: Automatically extracts individual sub-parts from multi-object `.3MF` files, `.OBJ` `o`/`g` groups, and multi-part `.ZIP` kits (as well as built-in multi-component samples) so you can assign a **different filament color & finish to each component** with live 3D rendering and exact per-spool volume shares.
   - **Bambu Studio–Accurate Split Rules**: A plain `.STL` loads as **one object**. *Split to Parts* always prints **By Layer** (with a prime tower); *Split to Objects* defaults to **By Layer** and can optionally switch to **By Object** (one color finished at a time, `N - 1` swaps, no prime tower).
@@ -30,7 +30,8 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 ### Personal Filament Library, Printed Stock & Transparent Quoting
 - **Visual Swatch Catalog**: Filterable by material (`PLA`, `PETG`, `ABS`, `TPU`, `ASA`), finish, and live stock status (`In Stock`, `Low Stock`, `Out of Stock`), with one-click **"Quote with Color"**.
 - **Printed Stock (Ready-to-Ship Storage)**: Public catalog of finished, in-stock prints with category filters, in-stock toggle, multi-color or photo previews, dimensions, selling price (`NT$`), live quantity badges, and one-click **Copy Order Inquiry** (while keeping internal manufacturing costs and storage bin locations private in Admin Studio).
-- **Weighted Per-Color AMS Purge & Dynamic Prime Tower**: Every color swap is charged to the **incoming** filament at **its own price per kg**, scaled by a color-transition flush factor (dark → light flushes ≈ 1.8–2.2× vs. ≈ 0.45–0.65× light → dark; swap time scales with flush volume, averaging ~75 s on Bambu A1 AMS lite). The **prime tower** (`35 mm` width + `3 mm` brim = `41 mm`, `45 mm³` per swap + sparse support shell up to the last color-change layer) is dynamically sized in both mass and bed footprint — and disabled automatically in **By Object** mode.
+- **Weighted Per-Color AMS Purge, Flush Multiplier & Dynamic Prime Tower**: Every color swap is charged to the **incoming** filament at **its own price per kg**, scaled by a color-transition flush factor (dark → light flushes ≈ 1.8–2.2× vs. ≈ 0.45–0.65× light → dark; swap time scales with flush volume, averaging ~75 s on Bambu A1 AMS lite) and an Admin-configurable **Flush Multiplier** (`0.2–2.5`, default `1.0`, matching Bambu Studio's global flushing volume multiplier). The **prime tower** (`35 mm` width + `3 mm` brim = `41 mm`, `45 mm³` per swap + sparse support shell up to the last color-change layer) is dynamically sized in both mass and bed footprint — and disabled automatically in **By Object** mode. Embedded flush and prime-tower mass is always itemized cleanly even on single-copy sliced `.3mf` jobs without double-charging.
+- **Bambu Lab A1 Hardware Guardrails**: Automatic live warnings when customers select **TPU** (incompatible with AMS lite — external spool only), **Glow-in-the-dark / fluorescent filaments** (abrasive, incompatible with AMS lite, and requires a `≥ 0.4 mm` hardened steel nozzle — flags `0.2 mm` nozzle selections), **ABS / ASA** (open-frame warping warning), or **mixed polymers** (e.g., PLA + PETG).
 - **Same-Plate Packing & Plate Consolidation (Bambu A1 Rules)**: Uses 2D grid / shelf packing with 0°/90° rotation against the `252 × 252 mm` usable bed (`4 mm` spacing in **By Layer**, reserving the prime tower corner; `73 mm` toolhead clearance and `25 mm` X-gantry rod height limit in **By Object**). When multiple copies fit on one plate in By Layer mode, filament swaps, flush waste, prime tower, and heat-up overhead stay **per plate** rather than multiplying per copy (including carving out embedded purge & swap time from sliced `.3mf` and MakerWorld metrics). Multi-plate `.3mf` projects that fit on fewer plates can also be consolidated and re-quoted.
 - **Promo Codes / Coupons**: Customers can enter a promo code in the quote panel. Codes are validated **server-side only** (percent or fixed NT$ off, optional minimum order, max discount cap and expiry date); the coupon list never appears in the public catalog. Coupons can also **waive selected charges**: core costs (machine time & wear, prep/setup fee, failure-rate buffer, studio margin) and any extra fee or provider-controlled add-on (e.g. sanding, packaging upgrade). The waived charge is removed from the full pricing chain, including its failure-buffer and margin share; filament and electricity are always charged. Demo codes: `WELCOME10` (10% off, min NT$150, cap NT$150), `FRIEND50` (NT$50 off orders ≥ NT$250) and `FREEFINISH` (waives fine sanding + packaging upgrade).
 - **Spool Inventory Alerts**: Checks required filament weight (including AMS purge waste) against private spool balances and warns when a print exceeds remaining grams.
@@ -40,7 +41,7 @@ ChromaQuote lets anyone with a 3D printer host their own public quoting site for
 ### Password-Protected Admin Studio (Private D1 DB)
 - **Filaments & Spools**: Full CRUD with color picker, material/finish, private cost per kg, remaining grams progress bars, and quick `-50g` / `Refill` buttons.
 - **Printed Storage Inventory**: Manage finished ready-to-ship prints with selling price, private internal cost & profit margin, private shelf/bin location, stock quantity (`-1` / `+1` buttons), photo URL or direct photo upload, and public visibility toggle.
-- **Printer & Pricing Rules**: Customize printer name, build volume (`X/Y/Z mm`), average wattage, electricity rate, machine hourly rate, setup fee, waste %, failure buffer %, profit margin %, minimum order price, AMS purge parameters, and public breakdown visibility.
+- **Printer & Pricing Rules**: Customize printer name, build volume (`X/Y/Z mm`), average wattage, electricity rate, machine hourly rate, setup fee, waste %, failure buffer %, profit margin %, minimum order price, AMS purge base grams & **Flush Multiplier** (`0.2–2.5`), and public breakdown visibility.
 - **Provider-Controlled Print Parameters & Add-ons**: Create custom dropdown selectors (e.g., Nozzle Size `0.4mm / 0.2mm +extra`, Build Plate Texture, Packaging) and paid toggle add-ons (e.g., Top Surface Ironing) with fixed or percentage surcharges and print-time multipliers.
 - **Extra Fee Rules**: Configure automatic surcharges (always, supports enabled, AMS multicolor, large prints) or customer-selectable services (rush queue, sanding/finishing).
 - **Coupons**: Create, edit, enable/disable and delete promo codes (percent or fixed amount, minimum order, max discount, expiry date, add-ons to waive, private notes).
@@ -163,19 +164,20 @@ chroma-quote/
 │   ├── components/
 │   │   ├── Header.tsx        # Desktop header + 4-tab mobile bottom navigation
 │   │   ├── Viewport3D.tsx    # Interactive Three.js preview (per-component & per-layer shaders)
+│   │   ├── PlateLayoutMiniMap.tsx # 2D top-down Bambu A1 build plate layout & prime tower mini-map
 │   │   ├── QuoteView.tsx     # 3D File / ZIP / MakerWorld quoting & breakdown
 │   │   ├── CatalogView.tsx   # Visual filament swatch library
 │   │   ├── PrintedStockView.tsx # Ready-to-ship printed storage & pricing catalog
 │   │   └── AdminView.tsx     # Private DB management studio
 │   ├── lib/
-│   │   ├── meshParser.ts     # STL, OBJ, 3MF (incl. Bambu slice_info.config), and ZIP parser
+│   │   ├── meshParser.ts     # STL, OBJ, 3MF (incl. Bambu slice_info.config, G-code & thumbnails), and ZIP parser
 │   │   ├── bookmarklet.ts    # 1-click MakerWorld bookmarklet & shareable URL builder
 │   │   └── api.ts            # Typed API client with local demo fallback
 │   ├── i18n/translations.ts  # English & Traditional Chinese dictionary
 │   └── styles/index.css      # Responsive studio design system & print stylesheet
 ├── worker/                   # Private Cloudflare Worker + D1 SQLite backend
 │   ├── wrangler.toml
-│   ├── migrations/           # 0001_init.sql .. 0008_bambu_a1_ams_tuning.sql
+│   ├── migrations/           # 0001_init.sql .. 0009_ams_flush_multiplier.sql
 │   └── src/index.ts
 ├── server/localApiPlugin.ts  # Local Node SQLite bridge for Vite dev server
 └── .github/workflows/        # Automated GitHub Pages deployment

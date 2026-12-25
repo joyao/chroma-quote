@@ -23,6 +23,7 @@ export const DEFAULT_PRICING_CONFIG: PricingConfig = {
   volumetricFlowMm3PerSec: 18,
   heatupMinutes: 7,
   amsPurgeGramsPerSwap: 0.45,
+  amsFlushMultiplier: 1.0,
   amsSwapSeconds: 75,
   amsPrimeTowerGrams: 12,
   showDetailedBreakdown: true,

@@ -455,6 +455,261 @@ export function packObjectsOntoPlates(
   return Math.max(1, oversizedPlates + plates.length);
 }
 
+export interface PlateLayoutRect {
+  x: number;
+  y: number;
+  w: number;
+  d: number;
+  label: string;
+}
+
+export interface PlateLayoutPreview {
+  bedX: number;
+  bedY: number;
+  marginMm: number;
+  gapMm: number;
+  printSequence: 'by_layer' | 'by_object';
+  rodHeightRestricted: boolean;
+  placed: PlateLayoutRect[];
+  primeTower?: { x: number; y: number; w: number; d: number };
+  copiesOnPlate1: number;
+  maxCopiesPerPlate: number;
+}
+
+/**
+ * Generates exact 2D coordinates on Plate 1 for the Build Plate Mini-Map SVG,
+ * matching `calculateCopiesPerPlate` and `packObjectsOntoPlates` rules identically.
+ */
+export function computePlateLayoutPreview(
+  footprintMm: { x: number; y: number; z: number },
+  quantity: number,
+  bedMm: { x: number; y: number; z: number },
+  options: PlatePackingOptions,
+  objectFootprintsMm?: Array<{ x: number; y: number; z: number }>
+): PlateLayoutPreview {
+  const margin = BAMBU_A1_LIMITS.bedEdgeMarginMm;
+  const usableX = Math.max(1, bedMm.x - margin * 2);
+  const usableY = Math.max(1, bedMm.y - margin * 2);
+  const isByObject = options.printSequence === 'by_object';
+  const gap = isByObject
+    ? BAMBU_A1_LIMITS.byObjectClearanceRadiusMm
+    : BAMBU_A1_LIMITS.byLayerSpacingMm +
+      (options.supports !== 'none' ? BAMBU_A1_LIMITS.supportExtraSpacingMm : 0);
+  const rodHeightRestricted =
+    isByObject && footprintMm.z > BAMBU_A1_LIMITS.byObjectHeightToRodMm;
+
+  const validMulti = (objectFootprintsMm || []).filter((o) => o && o.x > 0 && o.y > 0);
+  if (validMulti.length > 1) {
+    const tower = isByObject ? undefined : options.primeTowerMm;
+    const tw = tower ? Math.min(tower.x, tower.y) : 0;
+    const td = tower ? Math.max(tower.x, tower.y) : 0;
+    const limitX = tower ? usableX - tw - gap : usableX;
+    const limitY = tower ? usableY - td - gap : usableY;
+    const shelfMaxX = (yBottom: number, rowDepth: number) =>
+      tower && yBottom + rowDepth > limitY ? limitX : usableX;
+
+    interface Shelf {
+      y: number;
+      depth: number;
+      usedX: number;
+      hasTallObject: boolean;
+    }
+    const shelves: Shelf[] = [];
+    const placed: PlateLayoutRect[] = [];
+    let copiesPlaced = 0;
+
+    // Place full copies onto Plate 1 until Plate 1 is full (up to quantity)
+    const maxToTry = Math.min(Math.max(1, quantity), 32);
+    for (let copy = 1; copy <= maxToTry; copy++) {
+      const trialShelves = shelves.map((s) => ({ ...s }));
+      const trialPlaced: PlateLayoutRect[] = [];
+      let allFit = true;
+      const sorted = validMulti
+        .map((o, idx) => ({ ...o, idx }))
+        .sort((a, b) => Math.max(b.x, b.y) - Math.max(a.x, a.y));
+
+      for (const item of sorted) {
+        const isTall = isByObject && item.z > BAMBU_A1_LIMITS.byObjectHeightToRodMm;
+        const candidates: Array<[number, number]> =
+          Math.abs(item.x - item.y) < 0.01
+            ? [[item.x, item.y]]
+            : [
+                [Math.max(item.x, item.y), Math.min(item.x, item.y)],
+                [Math.min(item.x, item.y), Math.max(item.x, item.y)],
+              ];
+        let fitThis = false;
+        for (const shelf of trialShelves) {
+          if (isTall && shelf.hasTallObject) continue;
+          for (const [w, d] of candidates) {
+            const newDepth = Math.max(shelf.depth, d);
+            if (shelf.y + newDepth > usableY) continue;
+            const xPos = shelf.usedX + gap;
+            if (xPos + w <= shelfMaxX(shelf.y, newDepth)) {
+              trialPlaced.push({
+                x: margin + xPos,
+                y: margin + shelf.y,
+                w,
+                d,
+                label: `#${copy}`,
+              });
+              shelf.usedX = xPos + w;
+              shelf.depth = newDepth;
+              if (isTall) shelf.hasTallObject = true;
+              fitThis = true;
+              break;
+            }
+          }
+          if (fitThis) break;
+        }
+        if (!fitThis) {
+          const last = trialShelves[trialShelves.length - 1];
+          const nextY = last ? last.y + last.depth + gap : 0;
+          for (const [w, d] of candidates) {
+            if (nextY + d <= usableY && w <= shelfMaxX(nextY, d)) {
+              trialShelves.push({ y: nextY, depth: d, usedX: w, hasTallObject: isTall });
+              trialPlaced.push({
+                x: margin,
+                y: margin + nextY,
+                w,
+                d,
+                label: `#${copy}`,
+              });
+              fitThis = true;
+              break;
+            }
+          }
+        }
+        if (!fitThis) {
+          allFit = false;
+          break;
+        }
+      }
+      if (!allFit) break;
+      shelves.splice(0, shelves.length, ...trialShelves);
+      placed.push(...trialPlaced);
+      copiesPlaced++;
+    }
+
+    return {
+      bedX: bedMm.x,
+      bedY: bedMm.y,
+      marginMm: margin,
+      gapMm: gap,
+      printSequence: options.printSequence,
+      rodHeightRestricted:
+        isByObject && validMulti.some((o) => o.z > BAMBU_A1_LIMITS.byObjectHeightToRodMm),
+      placed,
+      ...(tower
+        ? { primeTower: { x: margin + usableX - tw, y: margin + usableY - td, w: tw, d: td } }
+        : {}),
+      copiesOnPlate1: Math.max(1, copiesPlaced),
+      maxCopiesPerPlate: Math.max(1, copiesPlaced),
+    };
+  }
+
+  // Single-object identical grid packing (matches calculateCopiesPerPlate)
+  const fx = Math.max(1, footprintMm.x);
+  const fy = Math.max(1, footprintMm.y);
+  const orientations: Array<[number, number]> =
+    Math.abs(fx - fy) < 0.01 ? [[fx, fy]] : [[fx, fy], [fy, fx]];
+  const tower = isByObject ? undefined : options.primeTowerMm;
+  const towerOrientations: Array<[number, number]> = tower
+    ? Math.abs(tower.x - tower.y) < 0.01
+      ? [[tower.x, tower.y]]
+      : [[tower.x, tower.y], [tower.y, tower.x]]
+    : [];
+
+  let bestCells: Array<{ x: number; y: number; w: number; d: number }> = [];
+  let bestTower: { x: number; y: number; w: number; d: number } | undefined;
+
+  for (const [w, d] of orientations) {
+    if (w > usableX || d > usableY) continue;
+    if (isByObject) {
+      const cols = rodHeightRestricted ? 1 : Math.floor((usableX + gap) / (w + gap));
+      const rows = Math.floor((usableY + gap) / (d + gap));
+      const cells: Array<{ x: number; y: number; w: number; d: number }> = [];
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          cells.push({ x: margin + c * (w + gap), y: margin + r * (d + gap), w, d });
+        }
+      }
+      if (cells.length > bestCells.length) {
+        bestCells = cells;
+        bestTower = undefined;
+      }
+      continue;
+    }
+
+    const cols = Math.floor((usableX + gap) / (w + gap));
+    const rows = Math.floor((usableY + gap) / (d + gap));
+    if (!tower) {
+      const cells: Array<{ x: number; y: number; w: number; d: number }> = [];
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          cells.push({ x: margin + c * (w + gap), y: margin + r * (d + gap), w, d });
+        }
+      }
+      if (cells.length > bestCells.length) {
+        bestCells = cells;
+        bestTower = undefined;
+      }
+      continue;
+    }
+
+    for (const [tw, td] of towerOrientations) {
+      if (tw > usableX || td > usableY) continue;
+      const limitX = usableX - tw - gap;
+      const limitY = usableY - td - gap;
+      const cells: Array<{ x: number; y: number; w: number; d: number }> = [];
+      for (let r = 0; r < rows; r++) {
+        const cellMaxY = r * (d + gap) + d;
+        for (let c = 0; c < cols; c++) {
+          const cellMaxX = c * (w + gap) + w;
+          if (cellMaxX <= limitX || cellMaxY <= limitY) {
+            cells.push({ x: margin + c * (w + gap), y: margin + r * (d + gap), w, d });
+          }
+        }
+      }
+      if (cells.length > bestCells.length) {
+        bestCells = cells;
+        bestTower = { x: margin + usableX - tw, y: margin + usableY - td, w: tw, d: td };
+      }
+    }
+  }
+
+  if (bestCells.length === 0) {
+    // Oversized or tight single copy centered on bed
+    const cw = Math.min(bedMm.x, fx);
+    const cd = Math.min(bedMm.y, fy);
+    bestCells = [{ x: (bedMm.x - cw) / 2, y: (bedMm.y - cd) / 2, w: cw, d: cd }];
+    if (tower) {
+      bestTower = {
+        x: Math.max(margin, bedMm.x - margin - tower.x),
+        y: Math.max(margin, bedMm.y - margin - tower.y),
+        w: tower.x,
+        d: tower.y,
+      };
+    }
+  }
+
+  const showCount = Math.min(Math.max(1, quantity), bestCells.length);
+  return {
+    bedX: bedMm.x,
+    bedY: bedMm.y,
+    marginMm: margin,
+    gapMm: gap,
+    printSequence: options.printSequence,
+    rodHeightRestricted,
+    placed: bestCells.slice(0, showCount).map((cell, idx) => ({
+      ...cell,
+      label: `#${idx + 1}`,
+    })),
+    ...(bestTower ? { primeTower: bestTower } : {}),
+    copiesOnPlate1: showCount,
+    maxCopiesPerPlate: Math.max(1, bestCells.length),
+  };
+}
+
 export function calculateServerQuote(
   req: QuoteRequest,
   filaments: AdminFilament[],
@@ -753,17 +1008,22 @@ export function calculateServerQuote(
   const rawPurgePerPlateById = new Map<string, number>();
   const swapInCountById = new Map<string, number>();
   let rawSwapSecondsPerPlate = 0;
+  const flushMultiplier = Math.max(
+    0.2,
+    Math.min(2.5, Number(pricing.amsFlushMultiplier ?? 1.0) || 1.0)
+  );
 
   for (const tr of baselineTransitions) {
     const factor = flushFactor(tr.from.colorHex, tr.to.colorHex);
-    const grams = pricing.amsPurgeGramsPerSwap * factor;
+    const grams = pricing.amsPurgeGramsPerSwap * factor * flushMultiplier;
     rawPurgePerPlateById.set(
       tr.to.id,
       (rawPurgePerPlateById.get(tr.to.id) || 0) + grams * tr.count
     );
     swapInCountById.set(tr.to.id, (swapInCountById.get(tr.to.id) || 0) + tr.count);
-    // Mechanical swap cycle (~65%) + color-dependent nozzle flush time (~35% × factor)
-    rawSwapSecondsPerPlate += pricing.amsSwapSeconds * (0.65 + 0.35 * factor) * tr.count;
+    // Mechanical swap cycle (~65%) + color- & multiplier-dependent nozzle flush time (~35% × factor × flushMultiplier)
+    rawSwapSecondsPerPlate +=
+      pricing.amsSwapSeconds * (0.65 + 0.35 * factor * flushMultiplier) * tr.count;
   }
   if (needsPrimeTower && effectivePrimeTowerGramsPerPlate > 0) {
     const towerShare = effectivePrimeTowerGramsPerPlate / activeColors.length;
@@ -773,13 +1033,20 @@ export function calculateServerQuote(
   }
 
   // Identical copies on 1 plate share the SAME filament swaps, flush, and prime tower (Bambu rule).
-  // For sliced .3mf (where used_g already contains 1-job purge), when copies share plates
-  // (savedPurgePlates > 0), we carve out the embedded purge so only model plastic scales by quantity.
+  // For sliced .3mf (where used_g already contains 1-job purge), always split out confirmed
+  // embedded flush + prime tower (zero double-charging: netModel + embeddedPurge === used_g)
+  // so AMS purge is transparently itemized even at quantity = 1 AND scales per-plate on batches.
   const savedPurgePlates = Math.max(0, quantity * originalPlates - batchPlates);
+  const gcodeOneJobPurge =
+    useDirectMetrics && !isConsolidatedMerge
+      ? (direct!.slicerFlushGrams || 0) + (direct!.slicerPrimeTowerGrams || 0)
+      : 0;
+  const hasConfirmedEmbeddedPurge =
+    gcodeOneJobPurge > 0 || originalPlates === 1 || savedPurgePlates > 0;
   const slicerExactCarveOut =
-    useSlicerExact && !isConsolidatedMerge && isMulticolor && savedPurgePlates > 0;
+    useSlicerExact && !isConsolidatedMerge && isMulticolor && hasConfirmedEmbeddedPurge;
   const slicerExactAddMergePurge =
-    useSlicerExact && isConsolidatedMerge && isMulticolor && providedTransitions.length > 0;
+    useSlicerExact && isConsolidatedMerge && isMulticolor && baselineTransitions.length > 0;
 
   const slicerGramsTotal = slicerPerFilament.reduce((s, g) => s + g.grams, 0) || 1;
   const singleJobDirectGrams = useDirectMetrics ? Math.max(0.5, direct!.weightGrams) : 0;
@@ -789,10 +1056,6 @@ export function calculateServerQuote(
   //  2) 3D mesh physical plastic weight (excess weight in a multicolor .3mf is flush + tower)
   const rawPurgePerPlateSum = Array.from(rawPurgePerPlateById.values()).reduce((s, g) => s + g, 0);
   const rawPurgeOneJob = rawPurgePerPlateSum * originalPlates;
-  const gcodeOneJobPurge =
-    useDirectMetrics && !isConsolidatedMerge
-      ? (direct!.slicerFlushGrams || 0) + (direct!.slicerPrimeTowerGrams || 0)
-      : 0;
   const meshImpliedOneJobPurge =
     useDirectMetrics && !isConsolidatedMerge && isMulticolor && hasMeshGeometry
       ? Math.max(0, singleJobDirectGrams - meshModelGramsOneCopy * 1.2)

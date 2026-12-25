@@ -2302,3 +2302,182 @@ textarea {
     line-height: 1.45;
   }
 }
+
+/* ---------- 2D Build Plate Mini-Map ---------- */
+.plate-minimap-card {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.plate-minimap-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.plate-minimap-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.plate-minimap-body {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.plate-minimap-svg {
+  width: 158px;
+  max-width: 100%;
+  height: auto;
+  flex-shrink: 0;
+  display: block;
+}
+
+.plate-minimap-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.plate-legend-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.plate-legend-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+
+/* ---------- Native Bambu .3mf Plate Thumbnails ---------- */
+.plate-thumb-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.plate-thumb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.plate-thumb-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 2px;
+}
+
+.plate-thumb-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.plate-thumb-btn:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.plate-thumb-img {
+  width: 68px;
+  height: 68px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #ffffff;
+  display: block;
+}
+
+.plate-thumb-label {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.plate-thumb-zoom {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: zoom-out;
+}
+
+.plate-thumb-zoom img {
+  max-width: 100%;
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.plate-thumb-zoom-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* ---------- Bambu A1 Hardware Guardrail Banners ---------- */
+.a1-hardware-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+@media (max-width: 480px) {
+  .plate-minimap-body {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .plate-minimap-svg {
+    width: 184px;
+    margin: 0 auto;
+  }
+
+  .plate-minimap-title {
+    font-size: 12px;
+  }
+
+  .plate-thumb-header {
+    font-size: 11.5px;
+  }
+}
+

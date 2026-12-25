@@ -1522,22 +1522,52 @@ export const AdminView: React.FC<AdminViewProps> = ({
               />
             </div>
             <div className="field">
-              <label className="field-label">AMS Purge per Swap (g)</label>
-              <input
-                className="input mono"
-                type="number"
-                step="0.1"
-                value={pricingDraft.amsPurgeGramsPerSwap}
-                onChange={(e) =>
-                  setPricingDraft({
-                    ...pricingDraft,
-                    amsPurgeGramsPerSwap: Number(e.target.value),
-                  })
-                }
-              />
+              <label className="field-label">
+                {locale === 'zh-TW' ? '單次沖洗基準 (g) & 沖洗係數' : 'AMS Purge (g) & Flush Multiplier'}
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <input
+                  className="input mono"
+                  type="number"
+                  step="0.05"
+                  min={0}
+                  max={5}
+                  title="Base purge grams per swap (0.45 g default)"
+                  value={pricingDraft.amsPurgeGramsPerSwap}
+                  onChange={(e) =>
+                    setPricingDraft({
+                      ...pricingDraft,
+                      amsPurgeGramsPerSwap: Number(e.target.value),
+                    })
+                  }
+                />
+                <input
+                  id="input-ams-flush-multiplier"
+                  className="input mono"
+                  type="number"
+                  step="0.05"
+                  min={0.2}
+                  max={2.5}
+                  title="Bambu Studio Flushing Volumes Multiplier (1.0 stock, 0.6–0.8 tuned / flush-to-infill)"
+                  value={pricingDraft.amsFlushMultiplier ?? 1.0}
+                  onChange={(e) =>
+                    setPricingDraft({
+                      ...pricingDraft,
+                      amsFlushMultiplier: Number(e.target.value),
+                    })
+                  }
+                />
+              </div>
+              <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                {locale === 'zh-TW'
+                  ? '沖洗係數預設 1.0；開「沖洗到填充」或減廢調校常見 0.6–0.8'
+                  : 'Multiplier defaults to 1.0 (0.6–0.8 for flush-to-infill / tuned setups)'}
+              </span>
             </div>
             <div className="field">
-              <label className="field-label">AMS Prime Tower (g) & Swap (s)</label>
+              <label className="field-label">
+                {locale === 'zh-TW' ? '擦拭塔基準 (g) & 單次換色 (秒)' : 'AMS Prime Tower (g) & Swap (s)'}
+              </label>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
                 <input
                   className="input mono"

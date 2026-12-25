@@ -51,6 +51,7 @@ import {
   TRANSLATIONS,
 } from '../i18n/translations';
 import { Viewport3D } from './Viewport3D';
+import { PlateLayoutMiniMap } from './PlateLayoutMiniMap';
 
 function hexToRgb(hex: string): [number, number, number] {
   const cleaned = hex.replace('#', '');
@@ -447,6 +448,95 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
       sharePercent: Math.max(1, Math.round((e.vol / safeTotal) * 100)),
     }));
   }, [isComponentColorMode, model?.components, resolvedComponentFilaments, resolvedSelectedFilaments]);
+
+  const [zoomedThumbUrl, setZoomedThumbUrl] = useState<string | null>(null);
+
+  // Bambu Lab A1 + AMS lite hardware guardrail warnings (TPU, Glow/夜光 + ≥0.4mm nozzle, ABS/ASA, mixed polymers)
+  const a1HardwareWarnings = useMemo(() => {
+    const selectedFils = effectiveFilamentsForQuote.map((e) => e.filament);
+    if (selectedFils.length === 0) return [];
+    const isMulti = selectedFils.length > 1;
+    const isGlow = (f: PublicFilament) =>
+      /glow|夜光|螢光/i.test(`${f.name} ${f.nameZh} ${f.finish} ${(f.tags || []).join(' ')}`);
+
+    const hasTpu = selectedFils.some((f) => f.material === 'TPU');
+    const hasGlow = selectedFils.some(isGlow);
+    const hasAbsAsa = selectedFils.some((f) => f.material === 'ABS' || f.material === 'ASA');
+
+    // Check if customer selected a 0.2 mm nozzle in studio print controls
+    const nozzleVal = String(effectiveSelectedControls['ctrl-nozzle'] || '');
+    const is02Nozzle = /02|0\.2/i.test(nozzleVal);
+
+    const warnings: Array<{ id: string; severity: 'danger' | 'warn'; zh: string; en: string }> = [];
+
+    if (hasTpu) {
+      warnings.push(
+        isMulti
+          ? {
+              id: 'tpu-ams',
+              severity: 'danger',
+              zh: 'TPU 彈性線材不可進入 AMS lite（易卡料捲管），請改為單色並使用外部料架進料。',
+              en: 'Flexible TPU cannot be fed through AMS lite (risk of tangles/jams). Switch to single-color external spool.',
+            }
+          : {
+              id: 'tpu-ext',
+              severity: 'warn',
+              zh: '提醒：TPU 不可進 AMS lite，實印時將由外部料架單色進料。',
+              en: 'Note: TPU is incompatible with AMS lite and will be printed single-color from the external spool.',
+            }
+      );
+    }
+
+    if (hasGlow) {
+      if (isMulti) {
+        warnings.push({
+          id: 'glow-ams',
+          severity: 'danger',
+          zh: '夜光（Glow）含高磨損螢光顆粒，不可進入 AMS lite（會磨損進料齒輪與鐵氟龍管），請改為單色外部料架列印，並須使用 ≥ 0.4 mm 硬化鋼噴頭。',
+          en: 'Glow-in-the-dark filament is abrasive and cannot be used in AMS lite (wears gears & PTFE tubes). Print single-color from the external spool with a ≥ 0.4 mm hardened steel nozzle.',
+        });
+      } else {
+        warnings.push({
+          id: 'glow-ext',
+          severity: 'warn',
+          zh: '提醒：夜光（Glow）不可進 AMS lite（須由外部料架進料），且須使用 ≥ 0.4 mm 硬化鋼噴頭。',
+          en: 'Note: Glow filament cannot use AMS lite (external spool only) and requires a ≥ 0.4 mm hardened steel nozzle.',
+        });
+      }
+      if (is02Nozzle) {
+        warnings.push({
+          id: 'glow-nozzle',
+          severity: 'danger',
+          zh: '夜光（Glow）不可搭配 0.2 mm 噴嘴（螢光顆粒極易堵頭），請改選 0.4 mm 或 0.6 mm 硬化鋼噴頭！',
+          en: 'Glow filament clogs 0.2 mm nozzles immediately — switch to a 0.4 mm or 0.6 mm hardened steel nozzle.',
+        });
+      }
+    }
+
+    if (hasAbsAsa) {
+      warnings.push({
+        id: 'abs-open-frame',
+        severity: 'warn',
+        zh: 'Bambu Lab A1 為開放式無封箱機身，列印 ABS / ASA 容易翹邊或層裂，建議優先改選 PETG 或 PLA。',
+        en: 'Bambu Lab A1 is an open-frame printer — ABS/ASA is prone to warping and layer cracking. PETG or PLA is strongly recommended.',
+      });
+    }
+
+    if (isMulti) {
+      const distinctMats = Array.from(new Set(selectedFils.map((f) => f.material)));
+      if (distinctMats.length > 1) {
+        const list = distinctMats.join(' + ');
+        warnings.push({
+          id: 'mixed-materials',
+          severity: 'warn',
+          zh: `偵測到不同材質混印（${list}），列印溫度與層間黏合性不同，僅建議作為異材質支撐介面使用。`,
+          en: `Mixed materials selected (${list}). Different print temperatures & poor interlayer bonding — recommended for support interfaces only.`,
+        });
+      }
+    }
+
+    return warnings;
+  }, [effectiveFilamentsForQuote, effectiveSelectedControls]);
 
   // Bambu Studio accurate swap simulation (explicit from→to transitions so purge can be weighted)
   //  - Parts inside ONE Object: always By Layer, using each Part's real Z range
@@ -1706,6 +1796,55 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 )}
               </div>
             )}
+
+            {model?.plateThumbnails && model.plateThumbnails.length > 0 && (
+              <div className="plate-thumb-card no-print" id="bambu-plate-thumbnails">
+                <div className="plate-thumb-header">
+                  <span>
+                    {locale === 'zh-TW'
+                      ? 'Bambu 原生切片縮圖（點擊放大檢視真實分色）'
+                      : 'Native Bambu Studio Plate Preview (click to zoom)'}
+                  </span>
+                  <span className="badge badge-neutral mono">
+                    {model.plateThumbnails.length} {t.bambu3mfPlates}
+                  </span>
+                </div>
+                <div className="plate-thumb-strip">
+                  {model.plateThumbnails.map((th) => (
+                    <button
+                      key={th.plateIndex}
+                      type="button"
+                      className="plate-thumb-btn"
+                      onClick={() =>
+                        setZoomedThumbUrl(zoomedThumbUrl === th.dataUrl ? null : th.dataUrl)
+                      }
+                      title={
+                        locale === 'zh-TW'
+                          ? `第 ${th.plateIndex} 盤縮圖`
+                          : `Plate ${th.plateIndex} preview`
+                      }
+                    >
+                      <img
+                        src={th.dataUrl}
+                        alt={`Plate ${th.plateIndex}`}
+                        className="plate-thumb-img"
+                      />
+                      <span className="plate-thumb-label mono">
+                        {locale === 'zh-TW' ? `第 ${th.plateIndex} 盤` : `Plate ${th.plateIndex}`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {zoomedThumbUrl && (
+                  <div className="plate-thumb-zoom" onClick={() => setZoomedThumbUrl(null)}>
+                    <img src={zoomedThumbUrl} alt="Zoomed plate preview" />
+                    <span className="plate-thumb-zoom-hint">
+                      {locale === 'zh-TW' ? '點擊圖片收合預覽' : 'Click image to close'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
           </>
         )}
 
@@ -2385,7 +2524,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   <input
                     type="range"
                     min={effectiveFilamentsForQuote.length - 1}
-                    max={300}
+                    max={Math.max(600, colorChanges)}
                     value={colorChanges}
                     style={{ accentColor: 'var(--accent)' }}
                     onChange={(e) => setColorChanges(Number(e.target.value))}
@@ -2395,6 +2534,23 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   </span>
                 </div>
               ))}
+
+            {a1HardwareWarnings.length > 0 && (
+              <div className="a1-hardware-warnings" id="a1-hardware-warnings">
+                {a1HardwareWarnings.map((w) => (
+                  <div
+                    key={w.id}
+                    className={`stock-banner ${w.severity === 'danger' ? 'insufficient' : 'low'}`}
+                    style={{ marginTop: 8 }}
+                  >
+                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span style={{ fontSize: 12, lineHeight: 1.45 }}>
+                      {locale === 'zh-TW' ? w.zh : w.en}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* 2. Print Settings & Optional Add-ons */}
@@ -2879,6 +3035,47 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 </div>
               )}
 
+              {!usingMakerWorldSpecs &&
+                quote.scaledDimensionsMm.x > 0 &&
+                quote.scaledDimensionsMm.y > 0 && (
+                  <PlateLayoutMiniMap
+                    footprintMm={
+                      plateConsolidation?.footprintMm
+                        ? {
+                            x: plateConsolidation.footprintMm.x,
+                            y: plateConsolidation.footprintMm.y,
+                            z: quote.scaledDimensionsMm.z || 20,
+                          }
+                        : quote.scaledDimensionsMm
+                    }
+                    objectFootprintsMm={
+                      isSeparateObjects && model?.components && model.components.length > 1
+                        ? model.components.map((c) => ({
+                            x: Math.round((c.dimensionsMm?.x ?? 0) * (scalePercent / 100) * 10) / 10,
+                            y: Math.round((c.dimensionsMm?.y ?? 0) * (scalePercent / 100) * 10) / 10,
+                            z: Math.round((c.dimensionsMm?.z ?? 10) * (scalePercent / 100) * 10) / 10,
+                          }))
+                        : undefined
+                    }
+                    quantity={quantity}
+                    platesUsed={quote.platesUsed ?? 1}
+                    copiesPerPlate={quote.copiesPerPlate ?? 1}
+                    bedMm={{
+                      x: catalog.printer.xMm,
+                      y: catalog.printer.yMm,
+                      z: catalog.printer.zMm,
+                    }}
+                    printSequence={quote.platePackingMode || 'by_layer'}
+                    supports={supports}
+                    primeTowerFootprintMm={
+                      quote.primeTowerUsed ? quote.primeTowerFootprintMm : undefined
+                    }
+                    primeTowerGrams={quote.primeTowerGrams}
+                    accentColorHex={effectiveFilamentsForQuote[0]?.filament.colorHex || '#d44d27'}
+                    locale={locale}
+                  />
+                )}
+
               {/* Transparent Cost Breakdown Table */}
               {quote.showDetailedBreakdown && (
                 <>
@@ -2896,9 +3093,12 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                         <td>{t.materialCost}</td>
                         <td>{formatTwd(quote.breakdown.materialCostTwd)}</td>
                       </tr>
-                      {quote.breakdown.purgeWasteCostTwd > 0 && (
+                      {(quote.breakdown.purgeWasteCostTwd > 0 || quote.purgeWeightGrams > 0) && (
                         <tr>
-                          <td>{t.purgeCost}</td>
+                          <td>
+                            {t.purgeCost}
+                            {quote.purgeWeightGrams > 0 ? ` (${quote.purgeWeightGrams}g)` : ''}
+                          </td>
                           <td>{formatTwd(quote.breakdown.purgeWasteCostTwd)}</td>
                         </tr>
                       )}

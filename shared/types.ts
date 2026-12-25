@@ -140,6 +140,8 @@ export interface PricingConfig {
   volumetricFlowMm3PerSec: number;
   heatupMinutes: number;
   amsPurgeGramsPerSwap: number;
+  /** Bambu Studio Flushing Volumes Multiplier (default 1.0; 0.6–0.8 when Flush-into-Infill / tuned) */
+  amsFlushMultiplier?: number;
   amsSwapSeconds: number;
   amsPrimeTowerGrams: number;
   showDetailedBreakdown: boolean;

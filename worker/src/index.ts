@@ -72,6 +72,7 @@ interface PricingRow {
   volumetric_flow_mm3_per_sec: number;
   heatup_minutes: number;
   ams_purge_grams_per_swap: number;
+  ams_flush_multiplier?: number;
   ams_swap_seconds: number;
   ams_prime_tower_grams: number;
   show_detailed_breakdown: number;
@@ -199,6 +200,10 @@ function mapPricingRow(row: PricingRow | null): PricingConfig {
     volumetricFlowMm3PerSec: Number(row.volumetric_flow_mm3_per_sec),
     heatupMinutes: Number(row.heatup_minutes),
     amsPurgeGramsPerSwap: Number(row.ams_purge_grams_per_swap),
+    amsFlushMultiplier:
+      row.ams_flush_multiplier !== undefined && row.ams_flush_multiplier !== null
+        ? Number(row.ams_flush_multiplier)
+        : 1.0,
     amsSwapSeconds: Number(row.ams_swap_seconds),
     amsPrimeTowerGrams: Number(row.ams_prime_tower_grams),
     showDetailedBreakdown: Boolean(row.show_detailed_breakdown),
@@ -631,9 +636,9 @@ export default {
               avg_wattage_w, electricity_rate_twd_per_kwh, machine_rate_twd_per_hour,
               setup_fee_twd, waste_factor_percent, failure_buffer_percent,
               profit_margin_percent, min_order_price_twd, volumetric_flow_mm3_per_sec,
-              heatup_minutes, ams_purge_grams_per_swap, ams_swap_seconds,
+              heatup_minutes, ams_purge_grams_per_swap, ams_flush_multiplier, ams_swap_seconds,
               ams_prime_tower_grams, show_detailed_breakdown, currency, updated_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TWD', datetime('now'))
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TWD', datetime('now'))
             ON CONFLICT(id) DO UPDATE SET
               printer_name=excluded.printer_name,
               build_volume_x=excluded.build_volume_x,
@@ -650,6 +655,7 @@ export default {
               volumetric_flow_mm3_per_sec=excluded.volumetric_flow_mm3_per_sec,
               heatup_minutes=excluded.heatup_minutes,
               ams_purge_grams_per_swap=excluded.ams_purge_grams_per_swap,
+              ams_flush_multiplier=excluded.ams_flush_multiplier,
               ams_swap_seconds=excluded.ams_swap_seconds,
               ams_prime_tower_grams=excluded.ams_prime_tower_grams,
               show_detailed_breakdown=excluded.show_detailed_breakdown,
@@ -671,6 +677,7 @@ export default {
               p.volumetricFlowMm3PerSec,
               p.heatupMinutes,
               p.amsPurgeGramsPerSwap,
+              Math.max(0.2, Math.min(2.5, Number(p.amsFlushMultiplier ?? 1.0) || 1.0)),
               p.amsSwapSeconds,
               p.amsPrimeTowerGrams,
               p.showDetailedBreakdown ? 1 : 0
