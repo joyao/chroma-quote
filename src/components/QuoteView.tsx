@@ -83,7 +83,12 @@ function matchClosestFilament(
     const colorDist = Math.sqrt(
       (tr - fr) ** 2 + (tg - fg) ** 2 + (tb - fb) ** 2
     );
-    const matPenalty = normMat.includes(f.material) ? 0 : 90;
+    const wantsGlow = /GLOW|夜光|螢光/.test(normMat);
+    const isGlowFil = f.material === 'PLA Glow' || f.finish === 'Glow';
+    const matMatch = wantsGlow
+      ? isGlowFil
+      : !isGlowFil && normMat.includes(f.material.toUpperCase());
+    const matPenalty = matMatch ? 0 : 90;
     const stockPenalty = f.stockStatus === 'out_of_stock' ? 140 : 0;
     const score = colorDist + matPenalty + stockPenalty;
     if (score < bestScore) {
@@ -468,7 +473,9 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     if (selectedFils.length === 0) return [];
     const isMulti = selectedFils.length > 1;
     const isGlow = (f: PublicFilament) =>
-      /glow|夜光|螢光/i.test(`${f.name} ${f.nameZh} ${f.finish} ${(f.tags || []).join(' ')}`);
+      f.material === 'PLA Glow' ||
+      f.finish === 'Glow' ||
+      /glow|夜光|螢光/i.test(`${f.name} ${f.nameZh} ${(f.tags || []).join(' ')}`);
 
     const hasTpu = selectedFils.some((f) => f.material === 'TPU');
     const hasGlow = selectedFils.some(isGlow);
@@ -503,23 +510,23 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
         warnings.push({
           id: 'glow-ams',
           severity: 'danger',
-          zh: '夜光（Glow）含高磨損螢光顆粒，不可進入 AMS lite（會磨損進料齒輪與鐵氟龍管），請改為單色外部料架列印，並須使用 ≥ 0.4 mm 硬化鋼噴頭。',
-          en: 'Glow-in-the-dark filament is abrasive and cannot be used in AMS lite (wears gears & PTFE tubes). Print single-color from the external spool with a ≥ 0.4 mm hardened steel nozzle.',
+          zh: '夜光（PLA Glow）含高磨損螢光顆粒，不可進入 AMS lite（會磨損進料齒輪與鐵氟龍管），請改為單色外部料架列印，並須使用 ≥ 0.4 mm 硬化鋼噴頭。',
+          en: 'PLA Glow filament is abrasive and cannot be used in AMS lite (wears gears & PTFE tubes). Print single-color from the external spool with a ≥ 0.4 mm hardened steel nozzle.',
         });
       } else {
         warnings.push({
           id: 'glow-ext',
           severity: 'warn',
-          zh: '提醒：夜光（Glow）不可進 AMS lite（須由外部料架進料），且須使用 ≥ 0.4 mm 硬化鋼噴頭。',
-          en: 'Note: Glow filament cannot use AMS lite (external spool only) and requires a ≥ 0.4 mm hardened steel nozzle.',
+          zh: '提醒：夜光（PLA Glow）不可進 AMS lite（須由外部料架進料），且須使用 ≥ 0.4 mm 硬化鋼噴頭。',
+          en: 'Note: PLA Glow cannot use AMS lite (external spool only) and requires a ≥ 0.4 mm hardened steel nozzle.',
         });
       }
       if (is02Nozzle) {
         warnings.push({
           id: 'glow-nozzle',
           severity: 'danger',
-          zh: '夜光（Glow）不可搭配 0.2 mm 噴嘴（螢光顆粒極易堵頭），請改選 0.4 mm 或 0.6 mm 硬化鋼噴頭！',
-          en: 'Glow filament clogs 0.2 mm nozzles immediately — switch to a 0.4 mm or 0.6 mm hardened steel nozzle.',
+          zh: '夜光（PLA Glow）不可搭配 0.2 mm 噴嘴（螢光顆粒極易堵頭），請改選 0.4 mm 或 0.6 mm 硬化鋼噴頭！',
+          en: 'PLA Glow clogs 0.2 mm nozzles immediately — switch to a 0.4 mm or 0.6 mm hardened steel nozzle.',
         });
       }
     }
@@ -534,7 +541,8 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     }
 
     if (isMulti) {
-      const distinctMats = Array.from(new Set(selectedFils.map((f) => f.material)));
+      const basePolymer = (m: PublicFilament['material']) => (m === 'PLA Glow' ? 'PLA' : m);
+      const distinctMats = Array.from(new Set(selectedFils.map((f) => basePolymer(f.material))));
       if (distinctMats.length > 1) {
         const list = distinctMats.join(' + ');
         warnings.push({

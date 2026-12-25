@@ -135,6 +135,17 @@ function buildMaterialForFilament(
         wireframe,
       });
       break;
+    case 'Glow':
+      mat = new THREE.MeshPhysicalMaterial({
+        color: baseColor,
+        emissive: isMultiLayer ? 0x000000 : hex,
+        emissiveIntensity: 0.24,
+        roughness: 0.52,
+        metalness: 0.04,
+        clearcoat: 0.12,
+        wireframe,
+      });
+      break;
     case 'Matte':
     default:
       mat = new THREE.MeshPhysicalMaterial({

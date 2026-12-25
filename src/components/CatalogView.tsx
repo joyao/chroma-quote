@@ -15,7 +15,7 @@ interface CatalogViewProps {
   onSelectForQuote: (filamentId: string) => void;
 }
 
-const MATERIALS: Array<'ALL' | MaterialType> = ['ALL', 'PLA', 'PETG', 'ABS', 'TPU', 'ASA'];
+const MATERIALS: Array<'ALL' | MaterialType> = ['ALL', 'PLA', 'PLA Glow', 'PETG', 'ABS', 'TPU', 'ASA'];
 const FINISHES: Array<'ALL' | FinishType> = [
   'ALL',
   'Matte',
@@ -23,6 +23,7 @@ const FINISHES: Array<'ALL' | FinishType> = [
   'Silk',
   'Translucent',
   'Sparkle',
+  'Glow',
 ];
 
 export const CatalogView: React.FC<CatalogViewProps> = ({

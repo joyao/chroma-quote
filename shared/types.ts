@@ -1,11 +1,12 @@
-export type MaterialType = 'PLA' | 'PETG' | 'ABS' | 'TPU' | 'ASA';
+export type MaterialType = 'PLA' | 'PLA Glow' | 'PETG' | 'ABS' | 'TPU' | 'ASA';
 
 export type FinishType =
   | 'Matte'
   | 'Glossy'
   | 'Silk'
   | 'Translucent'
-  | 'Sparkle';
+  | 'Sparkle'
+  | 'Glow';
 
 export type StockStatus = 'in_stock' | 'low_stock' | 'out_of_stock';
 

@@ -1038,14 +1038,19 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   <select
                     className="select"
                     value={editingFilament.material}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextMat = e.target.value as MaterialType;
+                      const isGlowMat = nextMat === 'PLA Glow';
+                      const isNoAmsMat = isGlowMat || nextMat === 'TPU';
                       setEditingFilament({
                         ...editingFilament,
-                        material: e.target.value as MaterialType,
-                      })
-                    }
+                        material: nextMat,
+                        ...(isGlowMat ? { finish: 'Glow', densityGPerCm3: 1.29 } : {}),
+                        ...(isNoAmsMat ? { amsSlot: null } : {}),
+                      });
+                    }}
                   >
-                    {(['PLA', 'PETG', 'ABS', 'TPU', 'ASA'] as MaterialType[]).map((m) => (
+                    {(['PLA', 'PLA Glow', 'PETG', 'ABS', 'TPU', 'ASA'] as MaterialType[]).map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
@@ -1058,14 +1063,16 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   <select
                     className="select"
                     value={editingFilament.finish}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextFin = e.target.value as FinishType;
                       setEditingFilament({
                         ...editingFilament,
-                        finish: e.target.value as FinishType,
-                      })
-                    }
+                        finish: nextFin,
+                        ...(nextFin === 'Glow' ? { amsSlot: null } : {}),
+                      });
+                    }}
                   >
-                    {(['Matte', 'Glossy', 'Silk', 'Translucent', 'Sparkle'] as FinishType[]).map(
+                    {(['Matte', 'Glossy', 'Silk', 'Translucent', 'Sparkle', 'Glow'] as FinishType[]).map(
                       (fin) => (
                         <option key={fin} value={fin}>
                           {fin}
@@ -2345,7 +2352,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       })
                     }
                   >
-                    {(['PLA', 'PETG', 'ABS', 'TPU', 'ASA'] as MaterialType[]).map((m) => (
+                    {(['PLA', 'PLA Glow', 'PETG', 'ABS', 'TPU', 'ASA'] as MaterialType[]).map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
