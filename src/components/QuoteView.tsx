@@ -134,14 +134,18 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   const [mwData, setMwData] = useState<MakerWorldInspectResponse | null>(null);
   const [mwSelectedProfileId, setMwSelectedProfileId] = useState<string>('');
   const [mwWeightGrams, setMwWeightGrams] = useState<number>(65);
+  const [mwWeightDraft, setMwWeightDraft] = useState<string | null>(null);
   const [mwHours, setMwHours] = useState<number>(2);
+  const [mwHoursDraft, setMwHoursDraft] = useState<string | null>(null);
   const [mwMins, setMwMins] = useState<number>(15);
+  const [mwMinsDraft, setMwMinsDraft] = useState<string | null>(null);
   const [useExact3mfData, setUseExact3mfData] = useState(true);
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
   const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   const [scalePercent, setScalePercent] = useState(100);
   const [quantity, setQuantity] = useState(1);
+  const [quantityDraft, setQuantityDraft] = useState<string | null>(null);
   const [layerHeightMm, setLayerHeightMm] = useState(0.2);
   const [infillPercent, setInfillPercent] = useState(15);
   const [wallLoops, setWallLoops] = useState(3);
@@ -1478,14 +1482,33 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                     <input
                       id="input-mw-weight"
                       type="number"
+                      inputMode="decimal"
                       min={1}
                       max={10000}
                       step="1"
                       className="input mono"
-                      value={mwWeightGrams}
-                      onChange={(e) =>
-                        setMwWeightGrams(Math.max(1, Number(e.target.value) || 0))
-                      }
+                      value={mwWeightDraft ?? String(mwWeightGrams)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMwWeightDraft(raw);
+                        if (raw.trim() !== '') {
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed > 0) {
+                            setMwWeightGrams(Math.min(10000, parsed));
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        if (mwWeightDraft !== null) {
+                          const parsed = Number(mwWeightDraft);
+                          setMwWeightGrams(
+                            Number.isFinite(parsed) && parsed >= 1
+                              ? Math.min(10000, parsed)
+                              : 1
+                          );
+                          setMwWeightDraft(null);
+                        }
+                      }}
                     />
                   </div>
                   <div className="field">
@@ -1495,13 +1518,32 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                     <input
                       id="input-mw-hours"
                       type="number"
+                      inputMode="numeric"
                       min={0}
                       max={200}
                       className="input mono"
-                      value={mwHours}
-                      onChange={(e) =>
-                        setMwHours(Math.max(0, Number(e.target.value) || 0))
-                      }
+                      value={mwHoursDraft ?? String(mwHours)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMwHoursDraft(raw);
+                        if (raw.trim() !== '') {
+                          const parsed = Math.floor(Number(raw));
+                          if (Number.isFinite(parsed) && parsed >= 0) {
+                            setMwHours(Math.min(200, parsed));
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        if (mwHoursDraft !== null) {
+                          const parsed = Math.floor(Number(mwHoursDraft));
+                          setMwHours(
+                            Number.isFinite(parsed) && parsed >= 0
+                              ? Math.min(200, parsed)
+                              : 0
+                          );
+                          setMwHoursDraft(null);
+                        }
+                      }}
                     />
                   </div>
                   <div className="field">
@@ -1511,13 +1553,32 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                     <input
                       id="input-mw-mins"
                       type="number"
+                      inputMode="numeric"
                       min={0}
                       max={59}
                       className="input mono"
-                      value={mwMins}
-                      onChange={(e) =>
-                        setMwMins(Math.max(0, Math.min(59, Number(e.target.value) || 0)))
-                      }
+                      value={mwMinsDraft ?? String(mwMins)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMwMinsDraft(raw);
+                        if (raw.trim() !== '') {
+                          const parsed = Math.floor(Number(raw));
+                          if (Number.isFinite(parsed) && parsed >= 0) {
+                            setMwMins(Math.min(59, parsed));
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        if (mwMinsDraft !== null) {
+                          const parsed = Math.floor(Number(mwMinsDraft));
+                          setMwMins(
+                            Number.isFinite(parsed) && parsed >= 0
+                              ? Math.min(59, parsed)
+                              : 0
+                          );
+                          setMwMinsDraft(null);
+                        }
+                      }}
                     />
                   </div>
                 </div>
@@ -2588,12 +2649,31 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                   id="input-qty"
                   className="input mono"
                   type="number"
+                  inputMode="numeric"
                   min={1}
                   max={100}
-                  value={quantity}
-                  onChange={(e) =>
-                    setQuantity(Math.max(1, Math.min(100, Number(e.target.value) || 1)))
-                  }
+                  value={quantityDraft ?? String(quantity)}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setQuantityDraft(raw);
+                    if (raw.trim() !== '') {
+                      const parsed = Math.floor(Number(raw));
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        setQuantity(Math.min(100, parsed));
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    if (quantityDraft !== null) {
+                      const parsed = Math.floor(Number(quantityDraft));
+                      setQuantity(
+                        Number.isFinite(parsed) && parsed >= 1
+                          ? Math.min(100, parsed)
+                          : 1
+                      );
+                      setQuantityDraft(null);
+                    }
+                  }}
                 />
               </div>
 
